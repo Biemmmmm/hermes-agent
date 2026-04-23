@@ -3,11 +3,24 @@
   perSystem = { pkgs, ... }:
     let
       python = pkgs.python311;
+
+      proxy = "http://127.0.0.1:7890";
     in {
       devShells.default = pkgs.mkShell {
         packages = with pkgs; [
           python uv nodejs_20 ripgrep git openssh ffmpeg
         ];
+
+        # ── Network proxy (FlClash on host) ──
+        HTTP_PROXY  = proxy;
+        HTTPS_PROXY = proxy;
+        http_proxy  = proxy;
+        https_proxy = proxy;
+        ALL_PROXY   = proxy;
+
+        # ── Mainland mirrors ──
+        UV_INDEX_URL           = "https://mirrors.aliyun.com/pypi/simple";
+        NPM_CONFIG_REGISTRY    = "https://registry.npmmirror.com";
 
         shellHook = ''
           echo "Hermes Agent dev shell"

@@ -1130,6 +1130,18 @@ async def _send_weixin(pconfig, chat_id, message, media_files=None):
     except ImportError:
         return {"error": "Weixin adapter not available."}
 
+    # Support "account_name:chat_id" prefix for multi-account targeting
+    account_name_or_id = None
+    if ":" in chat_id:
+        parts = chat_id.split(":", 1)
+        accounts = pconfig.extra.get("accounts") if isinstance(pconfig.extra, dict) else None
+        if accounts and isinstance(accounts, list):
+            for entry in accounts:
+                if isinstance(entry, dict) and entry.get("name") == parts[0]:
+                    account_name_or_id = parts[0]
+                    chat_id = parts[1]
+                    break
+
     try:
         return await send_weixin_direct(
             extra=pconfig.extra,
@@ -1137,6 +1149,7 @@ async def _send_weixin(pconfig, chat_id, message, media_files=None):
             chat_id=chat_id,
             message=message,
             media_files=media_files,
+            account_name_or_id=account_name_or_id,
         )
     except Exception as e:
         return _error(f"Weixin send failed: {e}")

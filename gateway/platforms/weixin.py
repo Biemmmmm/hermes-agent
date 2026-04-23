@@ -27,6 +27,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
@@ -295,6 +296,39 @@ class TypingTicketCache:
 
     def set(self, user_id: str, ticket: str) -> None:
         self._cache[user_id] = (ticket, time.time())
+
+
+# ---------------------------------------------------------------------------
+# Multi-account support: per-account config and runtime state
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _WeixinAccountConfig:
+    """Parsed per-account configuration (immutable after init)."""
+
+    name: str
+    account_id: str
+    token: str
+    base_url: str
+    cdn_base_url: str
+    dm_policy: str
+    allow_from: List[str]
+    group_policy: str
+    group_allow_from: List[str]
+
+
+@dataclass
+class _WeixinAccountRuntime:
+    """Mutable runtime state for a single Weixin account."""
+
+    config: _WeixinAccountConfig
+    session: Optional[Any] = None  # aiohttp.ClientSession
+    poll_task: Optional[asyncio.Task] = None
+    dedup: Any = None  # MessageDeduplicator — set lazily
+    typing_cache: Any = None  # TypingTicketCache — set lazily
+    lock_scope: Optional[str] = None
+    lock_identity: Optional[str] = None
 
 
 def _cdn_download_url(cdn_base_url: str, encrypted_query_param: str) -> str:
@@ -1058,14 +1092,13 @@ class WeixinAdapter(BasePlatformAdapter):
         hermes_home = str(get_hermes_home())
         self._hermes_home = hermes_home
         self._token_store = ContextTokenStore(hermes_home)
-        self._typing_cache = TypingTicketCache()
-        self._session: Optional[aiohttp.ClientSession] = None
-        self._poll_task: Optional[asyncio.Task] = None
-        self._dedup = MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS)
 
-        self._account_id = str(extra.get("account_id") or os.getenv("WEIXIN_ACCOUNT_ID", "")).strip()
-        self._token = str(config.token or extra.get("token") or os.getenv("WEIXIN_TOKEN", "")).strip()
-        self._base_url = str(extra.get("base_url") or os.getenv("WEIXIN_BASE_URL", ILINK_BASE_URL)).strip().rstrip("/")
+        # Multi-account state
+        self._accounts: Dict[str, _WeixinAccountRuntime] = {}
+        self._account_order: List[str] = []
+        self._chat_account: Dict[str, str] = {}
+
+        # Shared global settings
         self._cdn_base_url = str(
             extra.get("cdn_base_url") or os.getenv("WEIXIN_CDN_BASE_URL", WEIXIN_CDN_BASE_URL)
         ).strip().rstrip("/")
@@ -1079,27 +1112,175 @@ class WeixinAdapter(BasePlatformAdapter):
             extra.get("send_chunk_retry_delay_seconds")
             or os.getenv("WEIXIN_SEND_CHUNK_RETRY_DELAY_SECONDS", "1.0")
         )
-        self._dm_policy = str(extra.get("dm_policy") or os.getenv("WEIXIN_DM_POLICY", "open")).strip().lower()
-        self._group_policy = str(extra.get("group_policy") or os.getenv("WEIXIN_GROUP_POLICY", "disabled")).strip().lower()
-        allow_from = extra.get("allow_from")
-        if allow_from is None:
-            allow_from = os.getenv("WEIXIN_ALLOWED_USERS", "")
-        group_allow_from = extra.get("group_allow_from")
-        if group_allow_from is None:
-            group_allow_from = os.getenv("WEIXIN_GROUP_ALLOWED_USERS", "")
-        self._allow_from = self._coerce_list(allow_from)
-        self._group_allow_from = self._coerce_list(group_allow_from)
         self._split_multiline_messages = _coerce_bool(
             extra.get("split_multiline_messages")
             or os.getenv("WEIXIN_SPLIT_MULTILINE_MESSAGES"),
             default=False,
         )
 
-        if self._account_id and not self._token:
-            persisted = load_weixin_account(hermes_home, self._account_id)
+        # Global defaults for per-account settings (used as fallback)
+        global_dm_policy = str(extra.get("dm_policy") or os.getenv("WEIXIN_DM_POLICY", "open")).strip().lower()
+        global_group_policy = str(extra.get("group_policy") or os.getenv("WEIXIN_GROUP_POLICY", "disabled")).strip().lower()
+        global_allow_from = self._coerce_list(
+            extra.get("allow_from") if extra.get("allow_from") is not None
+            else os.getenv("WEIXIN_ALLOWED_USERS", "")
+        )
+        global_group_allow_from = self._coerce_list(
+            extra.get("group_allow_from") if extra.get("group_allow_from") is not None
+            else os.getenv("WEIXIN_GROUP_ALLOWED_USERS", "")
+        )
+        global_base_url = str(extra.get("base_url") or os.getenv("WEIXIN_BASE_URL", ILINK_BASE_URL)).strip().rstrip("/")
+
+        accounts_list = extra.get("accounts")
+        if accounts_list and isinstance(accounts_list, list):
+            # Multi-account mode
+            for entry in accounts_list:
+                if not isinstance(entry, dict):
+                    continue
+                acct = self._parse_account_config(
+                    entry, hermes_home, global_base_url,
+                    global_dm_policy, global_allow_from,
+                    global_group_policy, global_group_allow_from,
+                )
+                if acct:
+                    runtime = _WeixinAccountRuntime(
+                        config=acct,
+                        dedup=MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS),
+                        typing_cache=TypingTicketCache(),
+                    )
+                    self._accounts[acct.account_id] = runtime
+                    self._account_order.append(acct.account_id)
+        else:
+            # Legacy single-account mode
+            account_id = str(extra.get("account_id") or os.getenv("WEIXIN_ACCOUNT_ID", "")).strip()
+            token = str(config.token or extra.get("token") or os.getenv("WEIXIN_TOKEN", "")).strip()
+            base_url = global_base_url
+
+            if account_id and not token:
+                persisted = load_weixin_account(hermes_home, account_id)
+                if persisted:
+                    token = str(persisted.get("token") or "").strip()
+                    base_url = str(persisted.get("base_url") or base_url).strip().rstrip("/")
+
+            if account_id and token:
+                acct = _WeixinAccountConfig(
+                    name="default",
+                    account_id=account_id,
+                    token=token,
+                    base_url=base_url,
+                    cdn_base_url=self._cdn_base_url,
+                    dm_policy=global_dm_policy,
+                    allow_from=global_allow_from,
+                    group_policy=global_group_policy,
+                    group_allow_from=global_group_allow_from,
+                )
+                runtime = _WeixinAccountRuntime(
+                    config=acct,
+                    dedup=MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS),
+                    typing_cache=TypingTicketCache(),
+                )
+                self._accounts[account_id] = runtime
+                self._account_order.append(account_id)
+
+    def _parse_account_config(
+        self,
+        entry: Dict[str, Any],
+        hermes_home: str,
+        default_base_url: str,
+        default_dm_policy: str,
+        default_allow_from: List[str],
+        default_group_policy: str,
+        default_group_allow_from: List[str],
+    ) -> Optional[_WeixinAccountConfig]:
+        account_id = str(entry.get("account_id") or "").strip()
+        token = str(entry.get("token") or "").strip()
+        base_url = str(entry.get("base_url") or default_base_url).strip().rstrip("/")
+
+        if account_id and not token:
+            persisted = load_weixin_account(hermes_home, account_id)
             if persisted:
-                self._token = str(persisted.get("token") or "").strip()
-                self._base_url = str(persisted.get("base_url") or self._base_url).strip().rstrip("/")
+                token = str(persisted.get("token") or "").strip()
+                base_url = str(persisted.get("base_url") or base_url).strip().rstrip("/")
+
+        if not account_id or not token:
+            logger.warning("weixin: skipping account with missing account_id or token: %s", _safe_id(account_id))
+            return None
+
+        allow_from_val = entry.get("allow_from")
+        group_allow_from_val = entry.get("group_allow_from")
+
+        return _WeixinAccountConfig(
+            name=str(entry.get("name") or account_id),
+            account_id=account_id,
+            token=token,
+            base_url=base_url,
+            cdn_base_url=str(entry.get("cdn_base_url") or self._cdn_base_url).strip().rstrip("/"),
+            dm_policy=str(entry.get("dm_policy") or default_dm_policy).strip().lower(),
+            allow_from=self._coerce_list(
+                allow_from_val if allow_from_val is not None else default_allow_from
+            ),
+            group_policy=str(entry.get("group_policy") or default_group_policy).strip().lower(),
+            group_allow_from=self._coerce_list(
+                group_allow_from_val if group_allow_from_val is not None else default_group_allow_from
+            ),
+        )
+
+    # -- Backward-compatible property accessors --
+
+    @property
+    def _primary_runtime(self) -> Optional[_WeixinAccountRuntime]:
+        if self._account_order:
+            return self._accounts.get(self._account_order[0])
+        return None
+
+    @property
+    def _account_id(self) -> str:
+        rt = self._primary_runtime
+        return rt.config.account_id if rt else ""
+
+    @property
+    def _token(self) -> str:
+        rt = self._primary_runtime
+        return rt.config.token if rt else ""
+
+    @_token.setter
+    def _token(self, value: str) -> None:
+        rt = self._primary_runtime
+        if rt:
+            object.__setattr__(rt.config, 'token', value)
+
+    @property
+    def _base_url(self) -> str:
+        rt = self._primary_runtime
+        return rt.config.base_url if rt else ILINK_BASE_URL
+
+    @_base_url.setter
+    def _base_url(self, value: str) -> None:
+        rt = self._primary_runtime
+        if rt:
+            object.__setattr__(rt.config, 'base_url', value)
+
+    @property
+    def _session(self) -> Optional[aiohttp.ClientSession]:
+        rt = self._primary_runtime
+        return rt.session if rt else None
+
+    @_session.setter
+    def _session(self, value: Optional[aiohttp.ClientSession]) -> None:
+        rt = self._primary_runtime
+        if rt:
+            rt.session = value
+
+    def _get_account_for_chat(self, chat_id: str) -> Optional[_WeixinAccountRuntime]:
+        """Resolve the account runtime for a given chat_id."""
+        account_id = self._chat_account.get(chat_id)
+        if account_id and account_id in self._accounts:
+            return self._accounts[account_id]
+        # Fallback: if only one account, use it
+        if len(self._account_order) == 1:
+            return self._accounts.get(self._account_order[0])
+        # Fallback: primary account
+        return self._primary_runtime
 
     @staticmethod
     def _coerce_list(value: Any) -> List[str]:
@@ -1117,58 +1298,101 @@ class WeixinAdapter(BasePlatformAdapter):
             self._set_fatal_error("weixin_missing_dependency", message, retryable=False)
             logger.warning("[%s] %s", self.name, message)
             return False
-        if not self._token:
-            message = "Weixin startup failed: WEIXIN_TOKEN is required"
-            self._set_fatal_error("weixin_missing_token", message, retryable=False)
-            logger.warning("[%s] %s", self.name, message)
-            return False
-        if not self._account_id:
-            message = "Weixin startup failed: WEIXIN_ACCOUNT_ID is required"
-            self._set_fatal_error("weixin_missing_account", message, retryable=False)
+
+        if not self._accounts:
+            message = "Weixin startup failed: no accounts configured"
+            self._set_fatal_error("weixin_no_accounts", message, retryable=False)
             logger.warning("[%s] %s", self.name, message)
             return False
 
-        try:
-            if not self._acquire_platform_lock('weixin-bot-token', self._token, 'Weixin bot token'):
-                return False
-        except Exception as exc:
-            logger.debug("[%s] Token lock unavailable (non-fatal): %s", self.name, exc)
+        from gateway.status import acquire_scoped_lock
 
-        self._session = aiohttp.ClientSession(trust_env=True)
-        self._token_store.restore(self._account_id)
-        self._poll_task = asyncio.create_task(self._poll_loop(), name="weixin-poll")
+        connected_count = 0
+        for account_id in self._account_order:
+            runtime = self._accounts[account_id]
+            cfg = runtime.config
+
+            # Per-account platform lock
+            lock_scope = f'weixin-bot-token-{_safe_id(account_id)}'
+            try:
+                acquired, existing = acquire_scoped_lock(
+                    lock_scope, cfg.token,
+                    metadata={'platform': self.platform.value},
+                )
+                if not acquired:
+                    owner_pid = existing.get('pid') if isinstance(existing, dict) else None
+                    logger.warning(
+                        "[%s] Skipping account %s: lock held by PID %s",
+                        self.name, cfg.name, owner_pid,
+                    )
+                    continue
+                runtime.lock_scope = lock_scope
+                runtime.lock_identity = cfg.token
+            except Exception as exc:
+                logger.debug("[%s] Token lock unavailable for %s (non-fatal): %s", self.name, cfg.name, exc)
+
+            runtime.session = aiohttp.ClientSession(trust_env=True)
+            self._token_store.restore(account_id)
+            runtime.poll_task = asyncio.create_task(
+                self._poll_loop(account_id),
+                name=f"weixin-poll-{cfg.name}",
+            )
+            connected_count += 1
+            logger.info(
+                "[%s] Connected account=%s name=%s base=%s",
+                self.name, _safe_id(account_id), cfg.name, cfg.base_url,
+            )
+
+        if connected_count == 0:
+            message = "Weixin startup failed: no accounts could connect"
+            self._set_fatal_error("weixin_no_accounts_connected", message, retryable=False)
+            return False
+
         self._mark_connected()
-        logger.info("[%s] Connected account=%s base=%s", self.name, _safe_id(self._account_id), self._base_url)
+        logger.info("[%s] %d/%d account(s) connected", self.name, connected_count, len(self._accounts))
         return True
 
     async def disconnect(self) -> None:
         self._running = False
-        if self._poll_task and not self._poll_task.done():
-            self._poll_task.cancel()
-            try:
-                await self._poll_task
-            except asyncio.CancelledError:
-                pass
-        self._poll_task = None
-        if self._session and not self._session.closed:
-            await self._session.close()
-        self._session = None
-        self._release_platform_lock()
+        from gateway.status import release_scoped_lock
+
+        for account_id, runtime in self._accounts.items():
+            if runtime.poll_task and not runtime.poll_task.done():
+                runtime.poll_task.cancel()
+                try:
+                    await runtime.poll_task
+                except asyncio.CancelledError:
+                    pass
+            runtime.poll_task = None
+            if runtime.session and not runtime.session.closed:
+                await runtime.session.close()
+            runtime.session = None
+            # Release per-account lock
+            if runtime.lock_scope and runtime.lock_identity:
+                release_scoped_lock(runtime.lock_scope, runtime.lock_identity)
+                runtime.lock_scope = None
+                runtime.lock_identity = None
         self._mark_disconnected()
         logger.info("[%s] Disconnected", self.name)
 
-    async def _poll_loop(self) -> None:
-        assert self._session is not None
-        sync_buf = _load_sync_buf(self._hermes_home, self._account_id)
+    def _release_platform_lock(self) -> None:
+        """Override: locks are managed per-account in disconnect()."""
+        pass
+
+    async def _poll_loop(self, account_id: str) -> None:
+        runtime = self._accounts[account_id]
+        cfg = runtime.config
+        assert runtime.session is not None
+        sync_buf = _load_sync_buf(self._hermes_home, account_id)
         timeout_ms = LONG_POLL_TIMEOUT_MS
         consecutive_failures = 0
 
         while self._running:
             try:
                 response = await _get_updates(
-                    self._session,
-                    base_url=self._base_url,
-                    token=self._token,
+                    runtime.session,
+                    base_url=cfg.base_url,
+                    token=cfg.token,
                     sync_buf=sync_buf,
                     timeout_ms=timeout_ms,
                 )
@@ -1180,14 +1404,14 @@ class WeixinAdapter(BasePlatformAdapter):
                 errcode = response.get("errcode", 0)
                 if ret not in (0, None) or errcode not in (0, None):
                     if ret == SESSION_EXPIRED_ERRCODE or errcode == SESSION_EXPIRED_ERRCODE:
-                        logger.error("[%s] Session expired; pausing for 10 minutes", self.name)
+                        logger.error("[%s/%s] Session expired; pausing for 10 minutes", self.name, cfg.name)
                         await asyncio.sleep(600)
                         consecutive_failures = 0
                         continue
                     consecutive_failures += 1
                     logger.warning(
-                        "[%s] getUpdates failed ret=%s errcode=%s errmsg=%s (%d/%d)",
-                        self.name,
+                        "[%s/%s] getUpdates failed ret=%s errcode=%s errmsg=%s (%d/%d)",
+                        self.name, cfg.name,
                         ret,
                         errcode,
                         response.get("errmsg", ""),
@@ -1203,50 +1427,56 @@ class WeixinAdapter(BasePlatformAdapter):
                 new_sync_buf = str(response.get("get_updates_buf") or "")
                 if new_sync_buf:
                     sync_buf = new_sync_buf
-                    _save_sync_buf(self._hermes_home, self._account_id, sync_buf)
+                    _save_sync_buf(self._hermes_home, account_id, sync_buf)
 
                 for message in response.get("msgs") or []:
-                    asyncio.create_task(self._process_message_safe(message))
+                    asyncio.create_task(self._process_message_safe(account_id, message))
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 consecutive_failures += 1
-                logger.error("[%s] poll error (%d/%d): %s", self.name, consecutive_failures, MAX_CONSECUTIVE_FAILURES, exc)
+                logger.error("[%s/%s] poll error (%d/%d): %s", self.name, cfg.name, consecutive_failures, MAX_CONSECUTIVE_FAILURES, exc)
                 await asyncio.sleep(BACKOFF_DELAY_SECONDS if consecutive_failures >= MAX_CONSECUTIVE_FAILURES else RETRY_DELAY_SECONDS)
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
                     consecutive_failures = 0
 
-    async def _process_message_safe(self, message: Dict[str, Any]) -> None:
+    async def _process_message_safe(self, account_id: str, message: Dict[str, Any]) -> None:
         try:
-            await self._process_message(message)
+            await self._process_message(account_id, message)
         except Exception as exc:
             logger.error("[%s] unhandled inbound error from=%s: %s", self.name, _safe_id(message.get("from_user_id")), exc, exc_info=True)
 
-    async def _process_message(self, message: Dict[str, Any]) -> None:
-        assert self._session is not None
+    async def _process_message(self, account_id: str, message: Dict[str, Any]) -> None:
+        runtime = self._accounts[account_id]
+        cfg = runtime.config
+        assert runtime.session is not None
+
         sender_id = str(message.get("from_user_id") or "").strip()
         if not sender_id:
             return
-        if sender_id == self._account_id:
+        if sender_id == account_id:
             return
 
         message_id = str(message.get("message_id") or "").strip()
-        if message_id and self._dedup.is_duplicate(message_id):
+        if message_id and runtime.dedup.is_duplicate(message_id):
             return
 
-        chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
+        chat_type, effective_chat_id = _guess_chat_type(message, account_id)
         if chat_type == "group":
-            if self._group_policy == "disabled":
+            if cfg.group_policy == "disabled":
                 return
-            if self._group_policy == "allowlist" and effective_chat_id not in self._group_allow_from:
+            if cfg.group_policy == "allowlist" and effective_chat_id not in cfg.group_allow_from:
                 return
-        elif not self._is_dm_allowed(sender_id):
+        elif not self._is_dm_allowed(sender_id, cfg):
             return
+
+        # Track which account owns this chat
+        self._chat_account[effective_chat_id] = account_id
 
         context_token = str(message.get("context_token") or "").strip()
         if context_token:
-            self._token_store.set(self._account_id, sender_id, context_token)
-        asyncio.create_task(self._maybe_fetch_typing_ticket(sender_id, context_token or None))
+            self._token_store.set(account_id, sender_id, context_token)
+        asyncio.create_task(self._maybe_fetch_typing_ticket(account_id, sender_id, context_token or None))
 
         item_list = message.get("item_list") or []
         text = _extract_text(item_list)
@@ -1254,11 +1484,11 @@ class WeixinAdapter(BasePlatformAdapter):
         media_types: List[str] = []
 
         for item in item_list:
-            await self._collect_media(item, media_paths, media_types)
+            await self._collect_media(account_id, item, media_paths, media_types)
             ref_message = item.get("ref_msg") or {}
             ref_item = ref_message.get("message_item")
             if isinstance(ref_item, dict):
-                await self._collect_media(ref_item, media_paths, media_types)
+                await self._collect_media(account_id, ref_item, media_paths, media_types)
 
         if not text and not media_paths:
             return
@@ -1268,6 +1498,7 @@ class WeixinAdapter(BasePlatformAdapter):
             chat_type=chat_type,
             user_id=sender_id,
             user_name=sender_id,
+            user_id_alt=account_id,
         )
         event = MessageEvent(
             text=text,
@@ -1279,45 +1510,51 @@ class WeixinAdapter(BasePlatformAdapter):
             media_types=media_types,
             timestamp=datetime.now(),
         )
-        logger.info("[%s] inbound from=%s type=%s media=%d", self.name, _safe_id(sender_id), source.chat_type, len(media_paths))
+        logger.info("[%s] inbound from=%s type=%s account=%s media=%d", self.name, _safe_id(sender_id), source.chat_type, cfg.name, len(media_paths))
         await self.handle_message(event)
 
-    def _is_dm_allowed(self, sender_id: str) -> bool:
-        if self._dm_policy == "disabled":
+    def _is_dm_allowed(self, sender_id: str, cfg: Optional[_WeixinAccountConfig] = None) -> bool:
+        if cfg is None:
+            rt = self._primary_runtime
+            cfg = rt.config if rt else None
+        if cfg is None:
             return False
-        if self._dm_policy == "allowlist":
-            return sender_id in self._allow_from
+        if cfg.dm_policy == "disabled":
+            return False
+        if cfg.dm_policy == "allowlist":
+            return sender_id in cfg.allow_from
         return True
 
-    async def _collect_media(self, item: Dict[str, Any], media_paths: List[str], media_types: List[str]) -> None:
+    async def _collect_media(self, account_id: str, item: Dict[str, Any], media_paths: List[str], media_types: List[str]) -> None:
         item_type = item.get("type")
         if item_type == ITEM_IMAGE:
-            path = await self._download_image(item)
+            path = await self._download_image(account_id, item)
             if path:
                 media_paths.append(path)
                 media_types.append("image/jpeg")
         elif item_type == ITEM_VIDEO:
-            path = await self._download_video(item)
+            path = await self._download_video(account_id, item)
             if path:
                 media_paths.append(path)
                 media_types.append("video/mp4")
         elif item_type == ITEM_FILE:
-            path, mime = await self._download_file(item)
+            path, mime = await self._download_file(account_id, item)
             if path:
                 media_paths.append(path)
                 media_types.append(mime)
         elif item_type == ITEM_VOICE:
-            voice_path = await self._download_voice(item)
+            voice_path = await self._download_voice(account_id, item)
             if voice_path:
                 media_paths.append(voice_path)
                 media_types.append("audio/silk")
 
-    async def _download_image(self, item: Dict[str, Any]) -> Optional[str]:
+    async def _download_image(self, account_id: str, item: Dict[str, Any]) -> Optional[str]:
+        runtime = self._accounts[account_id]
         media = _media_reference(item, "image_item")
         try:
             data = await _download_and_decrypt_media(
-                self._session,
-                cdn_base_url=self._cdn_base_url,
+                runtime.session,
+                cdn_base_url=runtime.config.cdn_base_url,
                 encrypted_query_param=media.get("encrypt_query_param"),
                 aes_key_b64=(item.get("image_item") or {}).get("aeskey")
                 and base64.b64encode(bytes.fromhex(str((item.get("image_item") or {}).get("aeskey")))).decode("ascii")
@@ -1330,12 +1567,13 @@ class WeixinAdapter(BasePlatformAdapter):
             logger.warning("[%s] image download failed: %s", self.name, exc)
             return None
 
-    async def _download_video(self, item: Dict[str, Any]) -> Optional[str]:
+    async def _download_video(self, account_id: str, item: Dict[str, Any]) -> Optional[str]:
+        runtime = self._accounts[account_id]
         media = _media_reference(item, "video_item")
         try:
             data = await _download_and_decrypt_media(
-                self._session,
-                cdn_base_url=self._cdn_base_url,
+                runtime.session,
+                cdn_base_url=runtime.config.cdn_base_url,
                 encrypted_query_param=media.get("encrypt_query_param"),
                 aes_key_b64=media.get("aes_key"),
                 full_url=media.get("full_url"),
@@ -1346,15 +1584,16 @@ class WeixinAdapter(BasePlatformAdapter):
             logger.warning("[%s] video download failed: %s", self.name, exc)
             return None
 
-    async def _download_file(self, item: Dict[str, Any]) -> Tuple[Optional[str], str]:
+    async def _download_file(self, account_id: str, item: Dict[str, Any]) -> Tuple[Optional[str], str]:
+        runtime = self._accounts[account_id]
         file_item = item.get("file_item") or {}
         media = file_item.get("media") or {}
         filename = str(file_item.get("file_name") or "document.bin")
         mime = _mime_from_filename(filename)
         try:
             data = await _download_and_decrypt_media(
-                self._session,
-                cdn_base_url=self._cdn_base_url,
+                runtime.session,
+                cdn_base_url=runtime.config.cdn_base_url,
                 encrypted_query_param=media.get("encrypt_query_param"),
                 aes_key_b64=media.get("aes_key"),
                 full_url=media.get("full_url"),
@@ -1365,15 +1604,16 @@ class WeixinAdapter(BasePlatformAdapter):
             logger.warning("[%s] file download failed: %s", self.name, exc)
             return None, mime
 
-    async def _download_voice(self, item: Dict[str, Any]) -> Optional[str]:
+    async def _download_voice(self, account_id: str, item: Dict[str, Any]) -> Optional[str]:
+        runtime = self._accounts[account_id]
         voice_item = item.get("voice_item") or {}
         media = voice_item.get("media") or {}
         if voice_item.get("text"):
             return None
         try:
             data = await _download_and_decrypt_media(
-                self._session,
-                cdn_base_url=self._cdn_base_url,
+                runtime.session,
+                cdn_base_url=runtime.config.cdn_base_url,
                 encrypted_query_param=media.get("encrypt_query_param"),
                 aes_key_b64=media.get("aes_key"),
                 full_url=media.get("full_url"),
@@ -1384,22 +1624,23 @@ class WeixinAdapter(BasePlatformAdapter):
             logger.warning("[%s] voice download failed: %s", self.name, exc)
             return None
 
-    async def _maybe_fetch_typing_ticket(self, user_id: str, context_token: Optional[str]) -> None:
-        if not self._session or not self._token:
+    async def _maybe_fetch_typing_ticket(self, account_id: str, user_id: str, context_token: Optional[str]) -> None:
+        runtime = self._accounts.get(account_id)
+        if not runtime or not runtime.session or not runtime.config.token:
             return
-        if self._typing_cache.get(user_id):
+        if runtime.typing_cache.get(user_id):
             return
         try:
             response = await _get_config(
-                self._session,
-                base_url=self._base_url,
-                token=self._token,
+                runtime.session,
+                base_url=runtime.config.base_url,
+                token=runtime.config.token,
                 user_id=user_id,
                 context_token=context_token,
             )
             typing_ticket = str(response.get("typing_ticket") or "")
             if typing_ticket:
-                self._typing_cache.set(user_id, typing_ticket)
+                runtime.typing_cache.set(user_id, typing_ticket)
         except Exception as exc:
             logger.debug("[%s] getConfig failed for %s: %s", self.name, _safe_id(user_id), exc)
 
@@ -1411,6 +1652,7 @@ class WeixinAdapter(BasePlatformAdapter):
     async def _send_text_chunk(
         self,
         *,
+        runtime: _WeixinAccountRuntime,
         chat_id: str,
         chunk: str,
         context_token: Optional[str],
@@ -1421,9 +1663,9 @@ class WeixinAdapter(BasePlatformAdapter):
         for attempt in range(self._send_chunk_retries + 1):
             try:
                 await _send_message(
-                    self._session,
-                    base_url=self._base_url,
-                    token=self._token,
+                    runtime.session,
+                    base_url=runtime.config.base_url,
+                    token=runtime.config.token,
                     to=chat_id,
                     text=chunk,
                     context_token=context_token,
@@ -1456,15 +1698,17 @@ class WeixinAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        if not self._session or not self._token:
+        runtime = self._get_account_for_chat(chat_id)
+        if not runtime or not runtime.session or not runtime.config.token:
             return SendResult(success=False, error="Not connected")
-        context_token = self._token_store.get(self._account_id, chat_id)
+        context_token = self._token_store.get(runtime.config.account_id, chat_id)
         last_message_id: Optional[str] = None
         try:
             chunks = [c for c in self._split_text(self.format_message(content)) if c and c.strip()]
             for idx, chunk in enumerate(chunks):
                 client_id = f"hermes-weixin-{uuid.uuid4().hex}"
                 await self._send_text_chunk(
+                    runtime=runtime,
                     chat_id=chat_id,
                     chunk=chunk,
                     context_token=context_token,
@@ -1479,16 +1723,17 @@ class WeixinAdapter(BasePlatformAdapter):
             return SendResult(success=False, error=str(exc))
 
     async def send_typing(self, chat_id: str, metadata: Optional[Dict[str, Any]] = None) -> None:
-        if not self._session or not self._token:
+        runtime = self._get_account_for_chat(chat_id)
+        if not runtime or not runtime.session or not runtime.config.token:
             return
-        typing_ticket = self._typing_cache.get(chat_id)
+        typing_ticket = runtime.typing_cache.get(chat_id)
         if not typing_ticket:
             return
         try:
             await _send_typing(
-                self._session,
-                base_url=self._base_url,
-                token=self._token,
+                runtime.session,
+                base_url=runtime.config.base_url,
+                token=runtime.config.token,
                 to_user_id=chat_id,
                 typing_ticket=typing_ticket,
                 status=TYPING_START,
@@ -1497,16 +1742,17 @@ class WeixinAdapter(BasePlatformAdapter):
             logger.debug("[%s] typing start failed for %s: %s", self.name, _safe_id(chat_id), exc)
 
     async def stop_typing(self, chat_id: str) -> None:
-        if not self._session or not self._token:
+        runtime = self._get_account_for_chat(chat_id)
+        if not runtime or not runtime.session or not runtime.config.token:
             return
-        typing_ticket = self._typing_cache.get(chat_id)
+        typing_ticket = runtime.typing_cache.get(chat_id)
         if not typing_ticket:
             return
         try:
             await _send_typing(
-                self._session,
-                base_url=self._base_url,
-                token=self._token,
+                runtime.session,
+                base_url=runtime.config.base_url,
+                token=runtime.config.token,
                 to_user_id=chat_id,
                 typing_ticket=typing_ticket,
                 status=TYPING_STOP,
@@ -1556,10 +1802,11 @@ class WeixinAdapter(BasePlatformAdapter):
         caption: str = "",
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        if not self._session or not self._token:
+        runtime = self._get_account_for_chat(chat_id)
+        if not runtime or not runtime.session or not runtime.config.token:
             return SendResult(success=False, error="Not connected")
         try:
-            message_id = await self._send_file(chat_id, file_path, caption)
+            message_id = await self._send_file(runtime, chat_id, file_path, caption)
             return SendResult(success=True, message_id=message_id)
         except Exception as exc:
             logger.error("[%s] send_document failed to=%s: %s", self.name, _safe_id(chat_id), exc)
@@ -1573,10 +1820,11 @@ class WeixinAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        if not self._session or not self._token:
+        runtime = self._get_account_for_chat(chat_id)
+        if not runtime or not runtime.session or not runtime.config.token:
             return SendResult(success=False, error="Not connected")
         try:
-            message_id = await self._send_file(chat_id, video_path, caption or "")
+            message_id = await self._send_file(runtime, chat_id, video_path, caption or "")
             return SendResult(success=True, message_id=message_id)
         except Exception as exc:
             logger.error("[%s] send_video failed to=%s: %s", self.name, _safe_id(chat_id), exc)
@@ -1598,8 +1846,10 @@ class WeixinAdapter(BasePlatformAdapter):
         if not is_safe_url(url):
             raise ValueError(f"Blocked unsafe URL (SSRF protection): {url}")
 
-        assert self._session is not None
-        async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as response:
+        rt = self._primary_runtime
+        session = rt.session if rt else None
+        assert session is not None
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as response:
             response.raise_for_status()
             data = await response.read()
             suffix = Path(url.split("?", 1)[0]).suffix or ".bin"
@@ -1607,8 +1857,8 @@ class WeixinAdapter(BasePlatformAdapter):
             handle.write(data)
             return handle.name
 
-    async def _send_file(self, chat_id: str, path: str, caption: str) -> str:
-        assert self._session is not None and self._token is not None
+    async def _send_file(self, runtime: _WeixinAccountRuntime, chat_id: str, path: str, caption: str) -> str:
+        assert runtime.session is not None and runtime.config.token is not None
         plaintext = Path(path).read_bytes()
         media_type, item_builder = self._outbound_media_builder(path)
         filekey = secrets.token_hex(16)
@@ -1616,9 +1866,9 @@ class WeixinAdapter(BasePlatformAdapter):
         rawsize = len(plaintext)
         rawfilemd5 = hashlib.md5(plaintext).hexdigest()
         upload_response = await _get_upload_url(
-            self._session,
-            base_url=self._base_url,
-            token=self._token,
+            runtime.session,
+            base_url=runtime.config.base_url,
+            token=runtime.config.token,
             to_user_id=chat_id,
             media_type=media_type,
             filekey=filekey,
@@ -1637,17 +1887,17 @@ class WeixinAdapter(BasePlatformAdapter):
         if upload_full_url:
             upload_url = upload_full_url
         elif upload_param:
-            upload_url = _cdn_upload_url(self._cdn_base_url, upload_param, filekey)
+            upload_url = _cdn_upload_url(runtime.config.cdn_base_url, upload_param, filekey)
         else:
             raise RuntimeError(f"getUploadUrl returned neither upload_param nor upload_full_url: {upload_response}")
 
         encrypted_query_param = await _upload_ciphertext(
-            self._session,
+            runtime.session,
             ciphertext=ciphertext,
             upload_url=upload_url,
         )
 
-        context_token = self._token_store.get(self._account_id, chat_id)
+        context_token = self._token_store.get(runtime.config.account_id, chat_id)
         # The iLink API expects aes_key as base64(hex_string), not base64(raw_bytes).
         # Sending base64(raw_bytes) causes images to show as grey boxes on the
         # receiver side because the decryption key doesn't match.
@@ -1665,9 +1915,9 @@ class WeixinAdapter(BasePlatformAdapter):
         if caption:
             last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
             await _send_message(
-                self._session,
-                base_url=self._base_url,
-                token=self._token,
+                runtime.session,
+                base_url=runtime.config.base_url,
+                token=runtime.config.token,
                 to=chat_id,
                 text=self.format_message(caption),
                 context_token=context_token,
@@ -1676,8 +1926,8 @@ class WeixinAdapter(BasePlatformAdapter):
 
         last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
         await _api_post(
-            self._session,
-            base_url=self._base_url,
+            runtime.session,
+            base_url=runtime.config.base_url,
             endpoint=EP_SEND_MESSAGE,
             payload={
                 "msg": {
@@ -1690,7 +1940,7 @@ class WeixinAdapter(BasePlatformAdapter):
                     **({"context_token": context_token} if context_token else {}),
                 }
             },
-            token=self._token,
+            token=runtime.config.token,
             timeout_ms=API_TIMEOUT_MS,
         )
         return last_message_id
@@ -1765,22 +2015,63 @@ async def send_weixin_direct(
     chat_id: str,
     message: str,
     media_files: Optional[List[Tuple[str, bool]]] = None,
+    account_name_or_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     One-shot send helper for ``send_message`` and cron delivery.
 
     This bypasses the long-poll adapter lifecycle and uses the raw API directly.
+    When ``extra.accounts`` is configured (multi-account), use ``account_name_or_id``
+    to select which account to send from.  Falls back to the first account.
     """
-    account_id = str(extra.get("account_id") or os.getenv("WEIXIN_ACCOUNT_ID", "")).strip()
-    base_url = str(extra.get("base_url") or os.getenv("WEIXIN_BASE_URL", ILINK_BASE_URL)).strip().rstrip("/")
-    cdn_base_url = str(extra.get("cdn_base_url") or os.getenv("WEIXIN_CDN_BASE_URL", WEIXIN_CDN_BASE_URL)).strip().rstrip("/")
-    resolved_token = str(token or extra.get("token") or os.getenv("WEIXIN_TOKEN", "")).strip()
+    hermes_home_str = str(get_hermes_home())
+
+    # Resolve which account to use
+    accounts_list = extra.get("accounts")
+    if accounts_list and isinstance(accounts_list, list):
+        # Multi-account mode: find the matching account
+        target: Optional[Dict[str, Any]] = None
+        for entry in accounts_list:
+            if not isinstance(entry, dict):
+                continue
+            if account_name_or_id and (
+                entry.get("name") == account_name_or_id
+                or entry.get("account_id") == account_name_or_id
+            ):
+                target = entry
+                break
+        if target is None:
+            # Use first account as fallback
+            for entry in accounts_list:
+                if isinstance(entry, dict):
+                    target = entry
+                    break
+        if target is None:
+            return {"error": "Weixin: no accounts found in multi-account config."}
+
+        account_id = str(target.get("account_id") or "").strip()
+        resolved_token = str(target.get("token") or "").strip()
+        base_url = str(target.get("base_url") or extra.get("base_url") or os.getenv("WEIXIN_BASE_URL", ILINK_BASE_URL)).strip().rstrip("/")
+        cdn_base_url = str(target.get("cdn_base_url") or extra.get("cdn_base_url") or os.getenv("WEIXIN_CDN_BASE_URL", WEIXIN_CDN_BASE_URL)).strip().rstrip("/")
+
+        if account_id and not resolved_token:
+            persisted = load_weixin_account(hermes_home_str, account_id)
+            if persisted:
+                resolved_token = str(persisted.get("token") or "").strip()
+                base_url = str(persisted.get("base_url") or base_url).strip().rstrip("/")
+    else:
+        # Legacy single-account mode
+        account_id = str(extra.get("account_id") or os.getenv("WEIXIN_ACCOUNT_ID", "")).strip()
+        base_url = str(extra.get("base_url") or os.getenv("WEIXIN_BASE_URL", ILINK_BASE_URL)).strip().rstrip("/")
+        cdn_base_url = str(extra.get("cdn_base_url") or os.getenv("WEIXIN_CDN_BASE_URL", WEIXIN_CDN_BASE_URL)).strip().rstrip("/")
+        resolved_token = str(token or extra.get("token") or os.getenv("WEIXIN_TOKEN", "")).strip()
+
     if not resolved_token:
         return {"error": "Weixin token missing. Configure WEIXIN_TOKEN or platforms.weixin.token."}
     if not account_id:
         return {"error": "Weixin account ID missing. Configure WEIXIN_ACCOUNT_ID or platforms.weixin.extra.account_id."}
 
-    token_store = ContextTokenStore(str(get_hermes_home()))
+    token_store = ContextTokenStore(hermes_home_str)
     token_store.restore(account_id)
     context_token = token_store.get(account_id, chat_id)
 
@@ -1797,11 +2088,7 @@ async def send_weixin_direct(
                 },
             )
         )
-        adapter._session = session
-        adapter._token = resolved_token
-        adapter._account_id = account_id
-        adapter._base_url = base_url
-        adapter._cdn_base_url = cdn_base_url
+        adapter._primary_runtime.session = session
         adapter._token_store = token_store
 
         last_result: Optional[SendResult] = None
