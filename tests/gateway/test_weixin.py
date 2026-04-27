@@ -403,7 +403,8 @@ class TestWeixinOutboundMedia:
 
         assert result.success is True
         assert result.message_id == "msg-2"
-        adapter._send_file.assert_awaited_once_with("wxid_test123", "/tmp/report.pdf", "报告请看")
+        runtime = adapter._get_account_for_chat("wxid_test123")
+        adapter._send_file.assert_awaited_once_with(runtime, "wxid_test123", "/tmp/report.pdf", "报告请看")
 
     def test_send_file_uses_post_for_upload_full_url_and_hex_encoded_aes_key(self, tmp_path):
         class _UploadResponse:
@@ -453,7 +454,7 @@ class TestWeixinOutboundMedia:
              patch("gateway.platforms.weixin._api_post", new_callable=AsyncMock) as api_post_mock, \
              patch("gateway.platforms.weixin.secrets.token_hex", return_value="filekey-123"), \
              patch("gateway.platforms.weixin.secrets.token_bytes", return_value=aes_key):
-            message_id = asyncio.run(adapter._send_file("wxid_test123", str(image_path), ""))
+            message_id = asyncio.run(adapter._send_file(adapter._get_account_for_chat("wxid_test123"), "wxid_test123", str(image_path), ""))
 
         assert message_id.startswith("hermes-weixin-")
         assert len(session.post_calls) == 1
@@ -707,7 +708,9 @@ class TestWeixinVoiceSending:
         result = asyncio.run(adapter.send_voice("wxid_test123", str(source)))
 
         assert result.success is True
+        runtime = adapter._get_account_for_chat("wxid_test123")
         send_file_mock.assert_awaited_once_with(
+            runtime,
             "wxid_test123",
             str(source),
             "[voice message as attachment]",
@@ -750,7 +753,7 @@ class TestWeixinVoiceSending:
         upload_ciphertext_mock.return_value = "enc-q"
         api_post_mock.return_value = {"success": True}
 
-        asyncio.run(adapter._send_file("wxid_test123", str(silk), ""))
+        asyncio.run(adapter._send_file(adapter._get_account_for_chat("wxid_test123"), "wxid_test123", str(silk), ""))
 
         payload = api_post_mock.await_args.kwargs["payload"]
         voice_item = payload["msg"]["item_list"][0]["voice_item"]
