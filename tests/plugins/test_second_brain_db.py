@@ -158,6 +158,97 @@ class TestSearchRelevant:
         assert isinstance(results, list)
 
 
+class TestPunctuationSensitiveSearch:
+    """Regression: FTS5 unicode61 tokenizer folds punctuation, causing
+    C# to match C++ records. These tests verify the fix."""
+
+    def _insert_lang_records(self, db, now_ms):
+        db.insert(_make_row(now_ms, id="mem_csharp",
+                            summary="User writes C# services", detail=".NET backend"))
+        db.insert(_make_row(now_ms + 1, id="mem_cpp",
+                            summary="User writes C++ services", detail="game engine"))
+        db.insert(_make_row(now_ms + 2, id="mem_python",
+                            summary="User writes Python scripts", detail="automation"))
+
+    def test_search_csharp_not_recall_cpp(self, db, now_ms):
+        self._insert_lang_records(db, now_ms)
+        results = db.search_relevant("user:test", "C#", limit=10)
+        ids = [r["id"] for r in results]
+        assert "mem_csharp" in ids
+        assert "mem_cpp" not in ids
+
+    def test_search_cpp_not_recall_csharp(self, db, now_ms):
+        self._insert_lang_records(db, now_ms)
+        results = db.search_relevant("user:test", "C++", limit=10)
+        ids = [r["id"] for r in results]
+        assert "mem_cpp" in ids
+        assert "mem_csharp" not in ids
+
+    def test_search_normal_word_still_works(self, db, now_ms):
+        self._insert_lang_records(db, now_ms)
+        results = db.search_relevant("user:test", "services", limit=10)
+        ids = [r["id"] for r in results]
+        assert "mem_csharp" in ids
+        assert "mem_cpp" in ids
+
+    def test_search_nodejs_precise(self, db, now_ms):
+        db.insert(_make_row(now_ms, id="mem_nodejs",
+                            summary="User builds with node.js", detail="Express server"))
+        db.insert(_make_row(now_ms + 1, id="mem_node",
+                            summary="User uses Node for tooling", detail="build scripts"))
+        results = db.search_relevant("user:test", "node.js", limit=10)
+        ids = [r["id"] for r in results]
+        assert "mem_nodejs" in ids
+        assert "mem_node" not in ids
+
+    def test_trailing_question_mark_still_matches(self, db, now_ms):
+        """'Python?' should match 'User writes Python scripts'."""
+        db.insert(_make_row(now_ms, id="mem_py",
+                            summary="User writes Python scripts", detail=None))
+        results = db.search_relevant("user:test", "Python?", limit=10)
+        ids = [r["id"] for r in results]
+        assert "mem_py" in ids
+
+    def test_trailing_period_still_matches(self, db, now_ms):
+        """'services.' should match records containing 'services'."""
+        db.insert(_make_row(now_ms, id="mem_svc",
+                            summary="User deploys micro services", detail=None))
+        results = db.search_relevant("user:test", "services.", limit=10)
+        ids = [r["id"] for r in results]
+        assert "mem_svc" in ids
+
+    def test_mixed_query_with_punct_and_normal(self, db, now_ms):
+        """'C# services' should match C# records but not C++ records."""
+        db.insert(_make_row(now_ms, id="mem_cs_svc",
+                            summary="User writes C# services", detail=".NET backend"))
+        db.insert(_make_row(now_ms + 1, id="mem_cpp_svc",
+                            summary="User writes C++ services", detail="game engine"))
+        results = db.search_relevant("user:test", "C# services", limit=10)
+        ids = [r["id"] for r in results]
+        assert "mem_cs_svc" in ids
+        assert "mem_cpp_svc" not in ids
+
+    def test_punctuation_only_query_does_not_error(self, db, now_ms):
+        """'...' or '???' should not raise SQLite syntax error."""
+        db.insert(_make_row(now_ms, id="mem_punct_only",
+                            summary="User likes testing edge cases", detail=None))
+        results = db.search_relevant("user:test", "...", limit=10)
+        assert isinstance(results, list)
+
+    def test_mixed_punct_not_truncated_by_pre_filter(self, db, now_ms):
+        """C# record must survive the FTS pre-filter even when many non-C# matches exist."""
+        # Insert 1 C# record and 30 non-C# records that all match "services"
+        db.insert(_make_row(now_ms, id="mem_cs_target",
+                            summary="User writes C# services", detail=".NET backend"))
+        for i in range(30):
+            db.insert(_make_row(now_ms + i + 1, id=f"mem_noise_{i}",
+                                summary=f"User writes Java services for project {i}",
+                                detail="Spring backend"))
+        results = db.search_relevant("user:test", "C# services", limit=5)
+        ids = [r["id"] for r in results]
+        assert "mem_cs_target" in ids
+
+
 class TestPromoteToDurable:
     def test_correct_conditions(self, db, now_ms):
         db.insert(_make_row(now_ms, id="mem_promote_1",

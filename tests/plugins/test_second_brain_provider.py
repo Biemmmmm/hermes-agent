@@ -204,6 +204,47 @@ class TestHandleToolCall:
         assert result["total"] >= 1
 
 
+class TestInitFailure:
+    def test_init_failure_marks_unhealthy(self, tmp_path):
+        """Unwritable db_path -> is_healthy() returns False."""
+        bad_path = "/nonexistent/dir/deep/db.db"
+        p = SecondBrainProvider(max_records=10, db_path=bad_path)
+        p.initialize("test-session")
+        assert p.is_healthy() is False
+        assert p.is_available() is True  # pre-init check still passes
+
+    def test_tool_call_returns_unavailable_when_not_initialized(self, tmp_path):
+        """Tool call on uninitialized provider returns unavailable error."""
+        bad_path = "/nonexistent/dir/deep/db.db"
+        p = SecondBrainProvider(max_records=10, db_path=bad_path)
+        p.initialize("test-session")
+        result = json.loads(p.handle_tool_call("second_brain_search", {"query": "test"}))
+        assert result.get("error") == "second_brain_unavailable"
+
+    def test_remember_throws_when_unavailable(self, tmp_path):
+        """remember() raises RuntimeError when db is unavailable."""
+        bad_path = "/nonexistent/dir/deep/db.db"
+        p = SecondBrainProvider(max_records=10, db_path=bad_path)
+        p.initialize("test-session")
+        with pytest.raises(RuntimeError, match="second_brain unavailable"):
+            p.remember([_make_candidate()])
+
+    def test_prefetch_returns_empty_on_failure(self, tmp_path):
+        """prefetch() returns empty string when db is unavailable (no throw)."""
+        bad_path = "/nonexistent/dir/deep/db.db"
+        p = SecondBrainProvider(max_records=10, db_path=bad_path)
+        p.initialize("test-session")
+        assert p.prefetch("test") == ""
+
+    def test_system_prompt_shows_error(self, tmp_path):
+        """system_prompt_block() shows error message when init failed."""
+        bad_path = "/nonexistent/dir/deep/db.db"
+        p = SecondBrainProvider(max_records=10, db_path=bad_path)
+        p.initialize("test-session")
+        block = p.system_prompt_block()
+        assert "unavailable" in block
+
+
 class TestCrossSessionPersistence:
     def test_data_survives_reopen(self, provider, tmp_path):
         provider.remember([_make_candidate(summary="Persistent memory for testing")])

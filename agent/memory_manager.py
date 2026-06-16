@@ -412,3 +412,12 @@ class MemoryManager:
                     "Memory provider '%s' initialize failed: %s",
                     provider.name, e,
                 )
+
+        # Remove unhealthy providers so their tools are never exposed.
+        unhealthy = [p for p in self._providers if not p.is_healthy()]
+        for p in unhealthy:
+            logger.warning("Removing unhealthy memory provider '%s'", p.name)
+            self._providers.remove(p)
+        for tool_name in list(self._tool_to_provider):
+            if self._tool_to_provider[tool_name] not in self._providers:
+                del self._tool_to_provider[tool_name]

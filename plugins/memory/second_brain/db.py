@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -20,6 +21,53 @@ _ALLOWED_UPDATE_FIELDS = [
     "provenance", "dismissed", "superseded_by",
     "updated_at", "last_seen_at", "last_used_at", "last_used_query",
 ]
+
+
+def _escape_fts_token(token: str) -> str:
+    """Escape a single token for safe FTS5 MATCH usage.
+
+    Only prevents FTS syntax errors; does NOT guarantee that punctuation
+    is matched literally (unicode61 tokenizer folds/discards most symbols).
+    """
+    escaped = token.replace('"', '""')
+    return f'"{escaped}"'
+
+
+# Chars that FTS5 unicode61 folds/discards AND are semantically significant
+# when embedded *within* a token (e.g. C#, C++, node.js).
+# Trailing sentence punctuation (?, !, ., etc.) is handled separately.
+_INTERNAL_PUNCT_RE = re.compile(r'[#+/\-~`$%^&*=|<>()\[\]{}\\]')
+
+# Trailing punctuation that should be stripped before classification.
+_TRAILING_PUNCT_RE = re.compile(r'[?!.,;:]+$')
+
+
+def _normalize_token(token: str) -> str:
+    """Strip trailing sentence punctuation from a token."""
+    return _TRAILING_PUNCT_RE.sub('', token)
+
+
+def _has_internal_punct(token: str) -> bool:
+    """True if token has semantic internal punctuation (C#, C++, node.js).
+
+    Dots are only considered internal if they appear between alphanumeric chars
+    (e.g. node.js) but not at the end of a word (e.g. services.).
+    """
+    if _INTERNAL_PUNCT_RE.search(token):
+        return True
+    # Dot between alphanums: node.js, C.net
+    if re.search(r'\w\.\w', token):
+        return True
+    return False
+
+
+def _has_punctuation(token: str) -> bool:
+    """True if token contains chars that FTS5 unicode61 folds or discards.
+
+    Strips trailing sentence punctuation first so that "Python?" or "services."
+    are not treated as punctuation-sensitive tokens.
+    """
+    return _has_internal_punct(_normalize_token(token))
 
 
 class SecondBrainDB:
@@ -232,40 +280,81 @@ class SecondBrainDB:
         return has_negation != incoming_has_negation
 
     def search_relevant(self, user_key: str, query: str, limit: int = 10) -> List[Dict[str, Any]]:
-        """FTS5 search with OR-joined tokens, fallback to LIKE."""
+        """FTS5 search with punctuation-aware post-filtering."""
         db = self._ensure_db()
-        tokens = [t.replace('"', '"') for t in query.split() if len(t) > 0]
+        raw_tokens = [t for t in query.split() if len(t) > 0]
 
-        if not tokens:
+        if not raw_tokens:
             rows = db.execute(
                 "SELECT * FROM memories WHERE user_key = :user_key AND dismissed = 0 ORDER BY updated_at DESC LIMIT :limit",
                 {"user_key": user_key, "limit": limit},
             ).fetchall()
             return [dict(r) for r in rows]
 
-        fts_query = " OR ".join(tokens)
+        # Clean trailing sentence punctuation for classification
+        cleaned_tokens = [_normalize_token(t) for t in raw_tokens]
+        cleaned_tokens = [t for t in cleaned_tokens if t]
+
+        normal_tokens = [t for t in cleaned_tokens if not _has_punctuation(t)]
+        punct_tokens = [t for t in cleaned_tokens if _has_punctuation(t)]
+
+        # After stripping trailing punctuation, nothing left (e.g. "..." or "???")
+        if not normal_tokens and not punct_tokens:
+            return self.search_relevant(user_key, "", limit=limit)
+
+        # All punctuation-sensitive tokens: skip FTS, use case-insensitive LIKE
+        if not normal_tokens:
+            clauses = " AND ".join(
+                ["(LOWER(summary) LIKE ? OR LOWER(detail) LIKE ?)"] * len(punct_tokens)
+            )
+            params = []
+            for t in punct_tokens:
+                like_val = f"%{t.lower()}%"
+                params.extend([like_val, like_val])
+            sql = f"""
+                SELECT * FROM memories
+                WHERE user_key = ? AND dismissed = 0 AND ({clauses})
+                ORDER BY updated_at DESC LIMIT ?
+            """
+            rows = db.execute(sql, [user_key] + params + [limit]).fetchall()
+            return [dict(r) for r in rows]
+
+        # Mixed or normal-only: FTS for normal tokens, punct filter in SQL WHERE
+        fts_query = " OR ".join(_escape_fts_token(t) for t in normal_tokens)
+        # Add punct tokens as SQL-level LIKE predicates so LIMIT applies AFTER filtering
+        punct_clauses = " AND ".join(
+            ["(LOWER(m.summary) LIKE ? OR LOWER(m.detail) LIKE ?)"] * len(punct_tokens)
+        ) if punct_tokens else ""
+        punct_params = []
+        for t in punct_tokens:
+            like_val = f"%{t.lower()}%"
+            punct_params.extend([like_val, like_val])
+
+        where_extra = f" AND {punct_clauses}" if punct_clauses else ""
         try:
-            rows = db.execute("""
+            rows = db.execute(f"""
                 SELECT m.* FROM memories m
                 JOIN memories_fts fts ON m.rowid = fts.rowid
-                WHERE memories_fts MATCH :fts_query AND m.user_key = :user_key AND m.dismissed = 0
+                WHERE memories_fts MATCH ?
+                  AND m.user_key = ? AND m.dismissed = 0
+                  {where_extra}
                 ORDER BY rank
-                LIMIT :limit
-            """, {"fts_query": fts_query, "user_key": user_key, "limit": limit}).fetchall()
-            return [dict(r) for r in rows]
+                LIMIT ?
+            """, [fts_query, user_key] + punct_params + [limit]).fetchall()
         except Exception:
-            # Fallback to LIKE
-            like_clauses = " OR ".join(["(summary LIKE ? OR detail LIKE ?)"] * len(tokens))
+            # Fallback to LIKE for all tokens
+            like_clauses = " OR ".join(["(LOWER(summary) LIKE ? OR LOWER(detail) LIKE ?)"] * len(cleaned_tokens))
             likes = []
-            for t in tokens:
-                likes.extend([f"%{t}%", f"%{t}%"])
+            for t in cleaned_tokens:
+                likes.extend([f"%{t.lower()}%", f"%{t.lower()}%"])
             sql = f"""
                 SELECT * FROM memories
                 WHERE user_key = ? AND dismissed = 0 AND ({like_clauses})
                 ORDER BY updated_at DESC LIMIT ?
             """
             rows = db.execute(sql, [user_key] + likes + [limit]).fetchall()
-            return [dict(r) for r in rows]
+
+        return [dict(r) for r in rows]
 
     def soft_delete(self, id_: str) -> bool:
         """Mark a memory as dismissed."""
@@ -320,43 +409,48 @@ class SecondBrainDB:
     def prune_stale(self, user_key: str) -> Dict[str, int]:
         """Prune stale memories: active inferred >21d, active direct >42d, durable inferred >120d."""
         db = self._ensure_db()
-        now = int(time.time() * 1000)
-        twenty_one_days = 21 * 24 * 60 * 60 * 1000
-        forty_two_days = 42 * 24 * 60 * 60 * 1000
-        one_hundred_twenty_days = 120 * 24 * 60 * 60 * 1000
+        try:
+            now = int(time.time() * 1000)
+            twenty_one_days = 21 * 24 * 60 * 60 * 1000
+            forty_two_days = 42 * 24 * 60 * 60 * 1000
+            one_hundred_twenty_days = 120 * 24 * 60 * 60 * 1000
 
-        # Active inferred > 21 days
-        cursor1 = db.execute("""
-            UPDATE memories SET dismissed = 1, updated_at = :updated_at
-            WHERE user_key = :user_key AND scope = 'active' AND evidence_kind = 'inferred' AND dismissed = 0
-              AND last_seen_at < :cutoff AND last_seen_at > 0
-        """, {"updated_at": now, "user_key": user_key, "cutoff": now - twenty_one_days})
+            # Active inferred > 21 days
+            cursor1 = db.execute("""
+                UPDATE memories SET dismissed = 1, updated_at = :updated_at
+                WHERE user_key = :user_key AND scope = 'active' AND evidence_kind = 'inferred' AND dismissed = 0
+                  AND last_seen_at < :cutoff AND last_seen_at > 0
+            """, {"updated_at": now, "user_key": user_key, "cutoff": now - twenty_one_days})
 
-        # Active direct > 42 days
-        cursor2 = db.execute("""
-            UPDATE memories SET dismissed = 1, updated_at = :updated_at
-            WHERE user_key = :user_key AND scope = 'active' AND evidence_kind = 'direct' AND dismissed = 0
-              AND last_seen_at < :cutoff AND last_seen_at > 0
-        """, {"updated_at": now, "user_key": user_key, "cutoff": now - forty_two_days})
+            # Active direct > 42 days
+            cursor2 = db.execute("""
+                UPDATE memories SET dismissed = 1, updated_at = :updated_at
+                WHERE user_key = :user_key AND scope = 'active' AND evidence_kind = 'direct' AND dismissed = 0
+                  AND last_seen_at < :cutoff AND last_seen_at > 0
+            """, {"updated_at": now, "user_key": user_key, "cutoff": now - forty_two_days})
 
-        active_pruned = cursor1.rowcount + cursor2.rowcount
+            active_pruned = cursor1.rowcount + cursor2.rowcount
 
-        # Durable inferred > 120 days: decay confidence
-        db.execute("""
-            UPDATE memories SET confidence = MAX(0.15, confidence - 0.15), updated_at = :updated_at
-            WHERE user_key = :user_key AND scope = 'durable' AND evidence_kind = 'inferred' AND dismissed = 0
-              AND last_seen_at < :cutoff AND last_seen_at > 0
-        """, {"updated_at": now, "user_key": user_key, "cutoff": now - one_hundred_twenty_days})
+            # Durable inferred > 120 days: decay confidence
+            db.execute("""
+                UPDATE memories SET confidence = MAX(0.15, confidence - 0.15), updated_at = :updated_at
+                WHERE user_key = :user_key AND scope = 'durable' AND evidence_kind = 'inferred' AND dismissed = 0
+                  AND last_seen_at < :cutoff AND last_seen_at > 0
+            """, {"updated_at": now, "user_key": user_key, "cutoff": now - one_hundred_twenty_days})
 
-        # Hard delete durable with confidence < 0.3
-        cursor3 = db.execute("""
-            UPDATE memories SET dismissed = 1, updated_at = :updated_at
-            WHERE user_key = :user_key AND scope = 'durable' AND dismissed = 0
-              AND confidence < 0.3 AND last_seen_at < :cutoff AND last_seen_at > 0
-        """, {"updated_at": now, "user_key": user_key, "cutoff": now - one_hundred_twenty_days})
+            # Hard delete durable with confidence < 0.3
+            cursor3 = db.execute("""
+                UPDATE memories SET dismissed = 1, updated_at = :updated_at
+                WHERE user_key = :user_key AND scope = 'durable' AND dismissed = 0
+                  AND confidence < 0.3 AND last_seen_at < :cutoff AND last_seen_at > 0
+            """, {"updated_at": now, "user_key": user_key, "cutoff": now - one_hundred_twenty_days})
 
-        self.db.commit()
-        return {"active_pruned": active_pruned, "durable_pruned": cursor3.rowcount}
+            self.db.commit()
+            return {"active_pruned": active_pruned, "durable_pruned": cursor3.rowcount}
+        except Exception:
+            self.db.rollback()
+            logger.error("prune_stale failed, rolled back", exc_info=True)
+            return {"active_pruned": 0, "durable_pruned": 0}
 
     def set_meta(self, key: str, value: str) -> None:
         """Set a metadata key-value pair."""
@@ -402,13 +496,15 @@ class SecondBrainDB:
 
     def mark_used(self, ids: List[str], query: str) -> None:
         """Update last_used_at and last_used_query for given IDs."""
+        if not ids:
+            return
         db = self._ensure_db()
         now = int(time.time() * 1000)
-        for id_ in ids:
-            db.execute(
-                "UPDATE memories SET last_used_at = :last_used_at, last_used_query = :last_used_query, updated_at = :updated_at WHERE id = :id",
-                {"last_used_at": now, "last_used_query": query or None, "updated_at": now, "id": id_},
-            )
+        last_used_query = query or None
+        db.executemany(
+            "UPDATE memories SET last_used_at = :last_used_at, last_used_query = :last_used_query, updated_at = :updated_at WHERE id = :id",
+            [{"last_used_at": now, "last_used_query": last_used_query, "updated_at": now, "id": id_} for id_ in ids],
+        )
         self.db.commit()
 
     def close(self) -> None:

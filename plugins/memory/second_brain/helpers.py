@@ -33,15 +33,12 @@ MIN_SUMMARY_LEN: int = 12
 # Tokenization
 # ---------------------------------------------------------------------------
 
-_TOKEN_RE = re.compile(r"[^a-z0-9一-鿿]+")
-
 
 def tokenize(text: str) -> List[str]:
     """Lowercase, split on non-alphanumeric, filter len >= 2. CJK grouped into bigrams."""
-    import re as _re
     lower = text.lower()
     # Split into segments: Latin/alphanumeric runs vs CJK runs
-    segments = _re.split(r'([a-z0-9]+)', lower)
+    segments = re.split(r'([a-z0-9]+)', lower)
     tokens: list[str] = []
     for seg in segments:
         if not seg:

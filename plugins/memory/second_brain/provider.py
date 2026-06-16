@@ -134,7 +134,7 @@ class SecondBrainProvider(MemoryProvider):
 
     name = "second_brain"
 
-    def __init__(self, max_records: int = 50, db_path: Optional[str] = None) -> None:
+    def __init__(self, max_records: int = 50, db_path: Optional[str] = None, agent_context=None) -> None:
         self.max_records = max_records
         self._db_path = db_path
         self._db: Optional[SecondBrainDB] = None
@@ -143,27 +143,50 @@ class SecondBrainProvider(MemoryProvider):
         self._turn_count: int = 0
         self._last_consolidate_at: int = 0
         self._consolidate_throttle_ms: int = 5 * 60 * 1000
+        self._agent_context = agent_context
+        self._initialized: bool = False
+        self._init_error: Optional[str] = None
 
     # -- Core lifecycle -------------------------------------------------------
 
+    def _require_db(self) -> SecondBrainDB:
+        if self._db is None:
+            raise RuntimeError(f"second_brain unavailable: {self._init_error or 'not initialized'}")
+        return self._db
+
     def is_available(self) -> bool:
-        """Always available (local SQLite)."""
+        """Pre-init check: always True (SQLite is always usable)."""
         return True
+
+    def is_healthy(self) -> bool:
+        """Post-init health: True only after successful initialization."""
+        return self._initialized and self._db is not None
 
     def initialize(self, session_id: str, **kwargs: Any) -> None:
         """Initialize the provider for a session."""
+        if not session_id:
+            logger.warning("second_brain initialized without session_id")
         self._session_id = session_id
         hermes_home = kwargs.get("hermes_home", "")
         if hermes_home and not self._db_path:
             self._db_path = os.path.join(hermes_home, "second-brain", "second-brain.db")
         if not self._db_path:
             self._db_path = ":memory:"
-        self._db = SecondBrainDB(self._db_path)
-        self._db.init()
+        logger.info("second_brain initializing: session=%s, db=%s", session_id, self._db_path)
+        try:
+            self._db = SecondBrainDB(self._db_path)
+            self._db.init()
+            self._initialized = True
+        except Exception as e:
+            logger.error("second_brain init failed: %s", e, exc_info=True)
+            self._init_error = str(e)
+            self._db = None
 
     def system_prompt_block(self) -> str:
         """Return a summary of memory status for the system prompt."""
         if not self._db:
+            if self._init_error:
+                return f"Second brain memory is unavailable: {self._init_error}"
             return ""
         summary = self._get_summary()
         parts = []
@@ -183,19 +206,28 @@ class SecondBrainProvider(MemoryProvider):
 
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs: Any) -> str:
         """Dispatch tool calls to remember/search/stats."""
-        if tool_name == "second_brain_remember":
-            memories = args.get("memories", [])
-            result = self.remember(memories)
-            return json.dumps({"stored": len(result), "memories": [self._to_record(r) for r in result]})
-        elif tool_name == "second_brain_search":
-            query = args.get("query", "")
-            limit = args.get("limit", 10)
-            records = self.search(query, limit)
-            return json.dumps({"results": len(records), "memories": records})
-        elif tool_name == "second_brain_stats":
-            summary = self._get_summary()
-            return json.dumps(summary)
-        raise NotImplementedError(f"Unknown tool: {tool_name}")
+        try:
+            if tool_name == "second_brain_remember":
+                memories = args.get("memories", [])
+                result = self.remember(memories)
+                return json.dumps({"stored": len(result), "memories": [self._to_record(r) for r in result]})
+            elif tool_name == "second_brain_search":
+                query = args.get("query", "")
+                limit = args.get("limit", 10)
+                records = self.search(query, limit)
+                return json.dumps({"results": len(records), "memories": records})
+            elif tool_name == "second_brain_stats":
+                summary = self._get_summary()
+                return json.dumps(summary)
+            raise NotImplementedError(f"Unknown tool: {tool_name}")
+        except RuntimeError as e:
+            if "second_brain unavailable" in str(e):
+                logger.warning("second_brain tool unavailable: %s", tool_name)
+                return json.dumps({"error": "second_brain_unavailable", "message": str(e), "tool": tool_name})
+            raise
+        except Exception as e:
+            logger.error("second_brain tool error: %s: %s", tool_name, e, exc_info=True)
+            return json.dumps({"error": str(e), "tool": tool_name})
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         """Recall relevant context for the upcoming turn."""
@@ -222,54 +254,57 @@ class SecondBrainProvider(MemoryProvider):
 
     def remember(self, candidates: List[Dict[str, Any]], source: str = "conversation") -> List[Dict[str, Any]]:
         """Store memory candidates, merging conflicts and enforcing limits."""
-        if not self._db:
-            return []
+        db = self._require_db()
         if self._is_learning_paused():
             return []
 
         remembered: List[Dict[str, Any]] = []
         for candidate in candidates:
-            if not should_store_candidate(candidate):
-                continue
-
-            terms = normalize(candidate["summary"]).split()
-            terms = [t for t in terms if len(t) > 2]
-
-            merge_target = self._db.find_merge_candidate(self._user_key, candidate["type"], terms)
-            if merge_target and overlap_score(normalize(merge_target["summary"]), normalize(candidate["summary"])) >= 0.74:
-                merged = self._merge_record(merge_target, candidate)
-                if merged:
-                    remembered.append(merged)
-                continue
-
-            conflict_target = self._db.find_conflict_candidate(self._user_key, candidate["type"], terms)
-            if conflict_target:
-                winner = self._resolve_conflict(conflict_target, candidate)
-                if winner == "existing":
+            try:
+                if not should_store_candidate(candidate):
                     continue
 
-            record = self._insert_record(candidate, source)
-            if record:
-                remembered.append(record)
+                terms = normalize(candidate["summary"]).split()
+                terms = [t for t in terms if len(t) > 2]
 
-        self._enforce_max_records()
+                merge_target = db.find_merge_candidate(self._user_key, candidate["type"], terms)
+                if merge_target and overlap_score(normalize(merge_target["summary"]), normalize(candidate["summary"])) >= 0.74:
+                    merged = self._merge_record(merge_target, candidate)
+                    if merged:
+                        remembered.append(merged)
+                    continue
+
+                conflict_target = db.find_conflict_candidate(self._user_key, candidate["type"], terms)
+                if conflict_target:
+                    winner = self._resolve_conflict(conflict_target, candidate)
+                    if winner == "existing":
+                        continue
+
+                record = self._insert_record(candidate, source)
+                if record:
+                    remembered.append(record)
+            except (KeyError, TypeError) as e:
+                logger.warning("second_brain skipping invalid candidate: %s", e)
+
+        try:
+            self._enforce_max_records()
+        except Exception as e:
+            logger.warning("second_brain enforce_max_records failed: %s", e)
         return remembered
 
     def search(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
         """Search memories by query."""
-        if not self._db:
-            return []
-        rows = self._db.search_relevant(self._user_key, query, limit)
+        db = self._require_db()
+        rows = db.search_relevant(self._user_key, query, limit)
         return [self._to_record(r) for r in rows]
 
     def retrieve_relevant(
         self, query: str, max_records: int = 5, max_chars: int = 900
     ) -> Dict[str, Any]:
         """Retrieve relevant memories with budget-aware selection."""
-        if not self._db:
-            return {"records": [], "context": ""}
+        db = self._require_db()
 
-        fts_results = self._db.search_relevant(self._user_key, query, max(max_records * 2, 10))
+        fts_results = db.search_relevant(self._user_key, query, max(max_records * 2, 10))
         ranked = self._score_and_rank(fts_results, query)
 
         selected: List[Dict[str, Any]] = []
@@ -312,7 +347,7 @@ class SecondBrainProvider(MemoryProvider):
         for row in selected:
             context_lines.append(f"- [{row['type']}] {row['summary']}")
 
-        self._db.mark_used([r["id"] for r in selected], query)
+        db.mark_used([r["id"] for r in selected], query)
         return {
             "records": [self._to_record(r) for r in selected],
             "context": "\n".join(context_lines),
@@ -325,106 +360,116 @@ class SecondBrainProvider(MemoryProvider):
             return {"profileUpdated": False, "reflectionCount": 0}
         self._last_consolidate_at = now
 
-        if not self._db:
+        db = self._require_db()
+
+        try:
+            all_active = db.get_active(self._user_key)
+            non_reflection = [r for r in all_active if r["type"] != "reflection"]
+
+            profile_summary = build_profile_summary(non_reflection)
+            active_summary = build_active_summary(non_reflection)
+
+            old_profile = db.get_meta(f"{self._user_key}:profile_summary") or ""
+            old_active = db.get_meta(f"{self._user_key}:active_summary") or ""
+            profile_updated = profile_summary != old_profile or active_summary != old_active
+
+            db.set_meta(f"{self._user_key}:profile_summary", profile_summary)
+            db.set_meta(f"{self._user_key}:active_summary", active_summary)
+
+            reflections = build_reflection_candidates(non_reflection)
+            reflection_count = 0
+            for reflection in reflections:
+                try:
+                    same_type = db.get_by_type(self._user_key, "reflection")
+                    existing = find_merge_target(same_type, reflection)
+                    if existing:
+                        db.update({
+                            "id": existing["id"],
+                            "summary": reflection["summary"],
+                            "detail": reflection.get("detail") or existing["detail"],
+                            "confidence": clamp(max(existing["confidence"], reflection["confidence"]), 0, 1),
+                            "importance": clamp(max(existing["importance"], reflection["importance"]), 0, 1),
+                            "durability": clamp(max(existing["durability"], reflection["durability"]), 0, 1),
+                            "updated_at": _now_ms(),
+                            "last_seen_at": _now_ms(),
+                        })
+                    else:
+                        self._insert_reflection(reflection)
+                    reflection_count += 1
+                except Exception as e:
+                    logger.warning("second_brain consolidate reflection failed: %s", e)
+
+            return {"profileUpdated": profile_updated, "reflectionCount": reflection_count}
+        except Exception as e:
+            logger.error("second_brain consolidate failed: %s", e, exc_info=True)
             return {"profileUpdated": False, "reflectionCount": 0}
-
-        all_active = self._db.get_active(self._user_key)
-        non_reflection = [r for r in all_active if r["type"] != "reflection"]
-
-        profile_summary = build_profile_summary(non_reflection)
-        active_summary = build_active_summary(non_reflection)
-
-        old_profile = self._db.get_meta(f"{self._user_key}:profile_summary") or ""
-        old_active = self._db.get_meta(f"{self._user_key}:active_summary") or ""
-        profile_updated = profile_summary != old_profile or active_summary != old_active
-
-        self._db.set_meta(f"{self._user_key}:profile_summary", profile_summary)
-        self._db.set_meta(f"{self._user_key}:active_summary", active_summary)
-
-        reflections = build_reflection_candidates(non_reflection)
-        reflection_count = 0
-        for reflection in reflections:
-            same_type = self._db.get_by_type(self._user_key, "reflection")
-            existing = find_merge_target(same_type, reflection)
-            if existing:
-                self._db.update({
-                    "id": existing["id"],
-                    "summary": reflection["summary"],
-                    "detail": reflection.get("detail") or existing["detail"],
-                    "confidence": clamp(max(existing["confidence"], reflection["confidence"]), 0, 1),
-                    "importance": clamp(max(existing["importance"], reflection["importance"]), 0, 1),
-                    "durability": clamp(max(existing["durability"], reflection["durability"]), 0, 1),
-                    "updated_at": _now_ms(),
-                    "last_seen_at": _now_ms(),
-                })
-            else:
-                self._insert_reflection(reflection)
-            reflection_count += 1
-
-        return {"profileUpdated": profile_updated, "reflectionCount": reflection_count}
 
     def prune(self) -> Dict[str, Any]:
         """Prune stale memories: promote, prune, hard-delete dismissed."""
-        if not self._db:
+        db = self._require_db()
+        try:
+            promoted = db.promote_to_durable(self._user_key)
+            result = db.prune_stale(self._user_key)
+            hard_deleted = db.hard_delete_dismissed(self._user_key)
+            if hard_deleted > 0:
+                logger.debug("Hard deleted %s dismissed memories", hard_deleted)
+            return {
+                "activePruned": result["active_pruned"],
+                "durablePruned": result["durable_pruned"],
+                "promoted": promoted,
+            }
+        except Exception as e:
+            logger.error("second_brain prune failed: %s", e, exc_info=True)
             return {"activePruned": 0, "durablePruned": 0, "promoted": 0}
-        promoted = self._db.promote_to_durable(self._user_key)
-        result = self._db.prune_stale(self._user_key)
-        hard_deleted = self._db.hard_delete_dismissed(self._user_key)
-        if hard_deleted > 0:
-            logger.debug("Hard deleted %s dismissed memories", hard_deleted)
-        return {
-            "activePruned": result["active_pruned"],
-            "durablePruned": result["durable_pruned"],
-            "promoted": promoted,
-        }
 
     def clear(self) -> int:
         """Clear all memories for the current user."""
-        if not self._db:
-            return 0
-        return self._db.clear_by_type(self._user_key)
+        db = self._require_db()
+        return db.clear_by_type(self._user_key)
 
     # -- Internal methods -----------------------------------------------------
 
     def _get_summary(self) -> Dict[str, Any]:
         """Get a summary of memory state."""
-        if not self._db:
-            return {"total": 0, "byType": {}}
-        by_type = self._db.count_by_type(self._user_key)
+        db = self._require_db()
+        by_type = db.count_by_type(self._user_key)
         return {
-            "total": self._db.total_active(self._user_key),
+            "total": db.total_active(self._user_key),
             "byType": by_type,
             "learningPaused": self._is_learning_paused(),
-            "profileSummary": self._db.get_meta(f"{self._user_key}:profile_summary") or None,
-            "activeSummary": self._db.get_meta(f"{self._user_key}:active_summary") or None,
+            "profileSummary": db.get_meta(f"{self._user_key}:profile_summary") or None,
+            "activeSummary": db.get_meta(f"{self._user_key}:active_summary") or None,
         }
 
     def _get_profile(self) -> str:
-        if not self._db:
-            return ""
-        return self._db.get_meta(f"{self._user_key}:profile_summary") or ""
+        db = self._require_db()
+        return db.get_meta(f"{self._user_key}:profile_summary") or ""
 
     def _get_active_summary(self) -> str:
-        if not self._db:
-            return ""
-        return self._db.get_meta(f"{self._user_key}:active_summary") or ""
+        db = self._require_db()
+        return db.get_meta(f"{self._user_key}:active_summary") or ""
 
     def _is_learning_paused(self) -> bool:
-        if not self._db:
-            return False
-        return self._db.get_meta(f"{self._user_key}:learning_paused") == "1"
+        db = self._require_db()
+        return db.get_meta(f"{self._user_key}:learning_paused") == "1"
 
     def _insert_record(self, candidate: Dict[str, Any], source: str) -> Optional[Dict[str, Any]]:
         """Insert a new memory record."""
+        try:
+            mem_type = candidate["type"]
+            summary = candidate["summary"]
+        except (KeyError, TypeError) as e:
+            logger.warning("second_brain insert skipping missing fields: %s", e)
+            return None
         now = _now_ms()
         id_ = generate_id("mem")
-        scope = infer_scope(candidate["type"])
+        scope = infer_scope(mem_type)
         evidence_kind = candidate.get("evidence_kind") or ("inferred" if source == "conversation" else "system")
         row = {
             "id": id_,
             "user_key": self._user_key,
-            "type": candidate["type"],
-            "summary": candidate["summary"].strip(),
+            "type": mem_type,
+            "summary": summary.strip(),
             "detail": (candidate.get("detail") or "").strip() or None,
             "scope": scope,
             "evidence_kind": evidence_kind,
@@ -478,23 +523,27 @@ class SecondBrainProvider(MemoryProvider):
         self, existing: Dict[str, Any], candidate: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
         """Merge a candidate into an existing record."""
-        now = _now_ms()
-        evidence_kind = candidate.get("evidence_kind") or existing["evidence_kind"]
-        self._db.update({
-            "id": existing["id"],
-            "summary": pick_better_summary(existing["summary"], candidate["summary"]),
-            "detail": candidate.get("detail") or existing["detail"],
-            "provenance": candidate.get("detail") or existing["provenance"],
-            "evidence_kind": evidence_kind,
-            "confidence": clamp(max(existing["confidence"], candidate.get("confidence", 0)), 0, 1),
-            "importance": clamp(max(existing["importance"], candidate.get("importance", 0)), 0, 1),
-            "durability": clamp(max(existing["durability"], candidate.get("durability", 0)), 0, 1),
-            "evidence_count": existing["evidence_count"] + 1,
-            "updated_at": now,
-            "last_seen_at": now,
-        })
-        row = self._db.get_by_id(existing["id"])
-        return row
+        try:
+            now = _now_ms()
+            evidence_kind = candidate.get("evidence_kind") or existing["evidence_kind"]
+            self._db.update({
+                "id": existing["id"],
+                "summary": pick_better_summary(existing["summary"], candidate["summary"]),
+                "detail": candidate.get("detail") or existing["detail"],
+                "provenance": candidate.get("detail") or existing["provenance"],
+                "evidence_kind": evidence_kind,
+                "confidence": clamp(max(existing["confidence"], candidate.get("confidence", 0)), 0, 1),
+                "importance": clamp(max(existing["importance"], candidate.get("importance", 0)), 0, 1),
+                "durability": clamp(max(existing["durability"], candidate.get("durability", 0)), 0, 1),
+                "evidence_count": existing["evidence_count"] + 1,
+                "updated_at": now,
+                "last_seen_at": now,
+            })
+            row = self._db.get_by_id(existing["id"])
+            return row
+        except Exception as e:
+            logger.warning("second_brain merge failed: %s", e)
+            return None
 
     def _resolve_conflict(
         self, existing: Dict[str, Any], candidate: Dict[str, Any]
@@ -523,15 +572,14 @@ class SecondBrainProvider(MemoryProvider):
 
     def _enforce_max_records(self) -> None:
         """Dismiss lowest-health records when over the max limit."""
-        if not self._db:
-            return
-        total = self._db.total_active(self._user_key)
+        db = self._require_db()
+        total = db.total_active(self._user_key)
         if total <= self.max_records:
             return
-        all_active = self._db.get_active(self._user_key)
+        all_active = db.get_active(self._user_key)
         to_dismiss = sorted(all_active, key=memory_health_score, reverse=True)[self.max_records:]
         for row in to_dismiss:
-            self._db.soft_delete(row["id"])
+            db.soft_delete(row["id"])
         if to_dismiss:
             logger.debug("Enforced max records: dismissed %d", len(to_dismiss))
 

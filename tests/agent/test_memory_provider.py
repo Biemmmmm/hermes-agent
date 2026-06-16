@@ -352,6 +352,32 @@ class TestMemoryManager:
         assert p1._init_kwargs["session_id"] == "test-123"
         assert p1._init_kwargs["platform"] == "cli"
 
+    def test_unhealthy_provider_removed_after_init(self):
+        """Unhealthy providers are removed from the manager after initialize_all()."""
+        mgr = MemoryManager()
+        healthy = FakeMemoryProvider("builtin", available=True, tools=[
+            {"name": "builtin_tool", "description": "Builtin", "parameters": {}},
+        ])
+        # Provider that reports available but fails init (becomes unhealthy)
+        class InitFailProvider(FakeMemoryProvider):
+            def is_healthy(self):
+                return False
+        unhealthy = InitFailProvider("broken", available=True, tools=[
+            {"name": "broken_tool", "description": "Broken", "parameters": {}},
+        ])
+        mgr.add_provider(healthy)
+        mgr.add_provider(unhealthy)
+
+        mgr.initialize_all(session_id="test-session")
+
+        assert [p.name for p in mgr.providers] == ["builtin"]
+        assert not mgr.has_tool("broken_tool")
+        assert mgr.has_tool("builtin_tool")
+        schemas = mgr.get_all_tool_schemas()
+        names = {s["name"] for s in schemas}
+        assert "broken_tool" not in names
+        assert "builtin_tool" in names
+
     # -- Error resilience ---------------------------------------------------
 
     def test_prefetch_failure_doesnt_block(self):

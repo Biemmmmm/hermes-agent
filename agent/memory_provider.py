@@ -57,6 +57,14 @@ class MemoryProvider(ABC):
         Should not make network calls — just check config and installed deps.
         """
 
+    def is_healthy(self) -> bool:
+        """Post-init health check. True if the provider initialized successfully.
+
+        Called by MemoryManager after initialize_all() to decide whether to keep
+        or remove the provider. Default: True if is_available() (backward compat).
+        """
+        return self.is_available()
+
     @abstractmethod
     def initialize(self, session_id: str, **kwargs) -> None:
         """Initialize for a session.
