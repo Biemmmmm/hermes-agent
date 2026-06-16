@@ -23,15 +23,17 @@ import re
 import secrets
 import struct
 import tempfile
+import textwrap
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
 logger = logging.getLogger(__name__)
+
+WEIXIN_COPY_LINE_WIDTH = 120
 
 try:
     import aiohttp
@@ -90,7 +92,20 @@ MAX_CONSECUTIVE_FAILURES = 3
 RETRY_DELAY_SECONDS = 2
 BACKOFF_DELAY_SECONDS = 30
 SESSION_EXPIRED_ERRCODE = -14
+RATE_LIMIT_ERRCODE = -2  # iLink frequency limit — backoff and retry
 MESSAGE_DEDUP_TTL_SECONDS = 300
+
+
+def _is_stale_session_ret(
+    ret: "Optional[int]", errcode: "Optional[int]", errmsg: "Optional[str]",
+) -> bool:
+    """True when iLink returns ret=-2 / errcode=-2 with 'unknown error',
+    which is a stale-session signal (same as errcode=-14) rather than
+    a genuine rate limit."""
+    if ret != RATE_LIMIT_ERRCODE and errcode != RATE_LIMIT_ERRCODE:
+        return False
+    return (errmsg or "").lower() == "unknown error"
+
 
 MEDIA_IMAGE = 1
 MEDIA_VIDEO = 2
@@ -320,40 +335,6 @@ class TypingTicketCache:
         self._cache[user_id] = (ticket, time.time())
 
 
-# ---------------------------------------------------------------------------
-# Multi-account support: per-account config and runtime state
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class _WeixinAccountConfig:
-    """Parsed per-account configuration (immutable after init)."""
-
-    name: str
-    account_id: str
-    token: str
-    base_url: str
-    cdn_base_url: str
-    dm_policy: str
-    allow_from: List[str]
-    group_policy: str
-    group_allow_from: List[str]
-
-
-@dataclass
-class _WeixinAccountRuntime:
-    """Mutable runtime state for a single Weixin account."""
-
-    config: _WeixinAccountConfig
-    poll_session: Optional[Any] = None  # aiohttp.ClientSession
-    send_session: Optional[Any] = None  # aiohttp.ClientSession
-    poll_task: Optional[asyncio.Task] = None
-    dedup: Any = None  # MessageDeduplicator — set lazily
-    typing_cache: Any = None  # TypingTicketCache — set lazily
-    lock_scope: Optional[str] = None
-    lock_identity: Optional[str] = None
-
-
 def _cdn_download_url(cdn_base_url: str, encrypted_query_param: str) -> str:
     return f"{cdn_base_url.rstrip('/')}/download?encrypted_query_param={quote(encrypted_query_param, safe='')}"
 
@@ -397,12 +378,16 @@ async def _api_post(
 ) -> Dict[str, Any]:
     body = _json_dumps({**payload, "base_info": _base_info()})
     url = f"{base_url.rstrip('/')}/{endpoint}"
-    timeout = aiohttp.ClientTimeout(total=timeout_ms / 1000)
-    async with session.post(url, data=body, headers=_headers(token, body), timeout=timeout) as response:
-        raw = await response.text()
-        if not response.ok:
-            raise RuntimeError(f"iLink POST {endpoint} HTTP {response.status}: {raw[:200]}")
-        return json.loads(raw)
+    # Use asyncio.wait_for() instead of aiohttp ClientTimeout to avoid
+    # "Timeout context manager should be used inside a task" errors when
+    # invoked via asyncio.run_coroutine_threadsafe() from cron jobs.
+    async def _do() -> Dict[str, Any]:
+        async with session.post(url, data=body, headers=_headers(token, body)) as response:
+            raw = await response.text()
+            if not response.ok:
+                raise RuntimeError(f"iLink POST {endpoint} HTTP {response.status}: {raw[:200]}")
+            return json.loads(raw)
+    return await asyncio.wait_for(_do(), timeout=timeout_ms / 1000)
 
 
 async def _api_get(
@@ -417,12 +402,16 @@ async def _api_get(
         "iLink-App-Id": ILINK_APP_ID,
         "iLink-App-ClientVersion": str(ILINK_APP_CLIENT_VERSION),
     }
-    timeout = aiohttp.ClientTimeout(total=timeout_ms / 1000)
-    async with session.get(url, headers=headers, timeout=timeout) as response:
-        raw = await response.text()
-        if not response.ok:
-            raise RuntimeError(f"iLink GET {endpoint} HTTP {response.status}: {raw[:200]}")
-        return json.loads(raw)
+    # Use asyncio.wait_for() instead of aiohttp ClientTimeout to avoid
+    # "Timeout context manager should be used inside a task" errors when
+    # invoked via asyncio.run_coroutine_threadsafe() from cron jobs.
+    async def _do() -> Dict[str, Any]:
+        async with session.get(url, headers=headers) as response:
+            raw = await response.text()
+            if not response.ok:
+                raise RuntimeError(f"iLink GET {endpoint} HTTP {response.status}: {raw[:200]}")
+            return json.loads(raw)
+    return await asyncio.wait_for(_do(), timeout=timeout_ms / 1000)
 
 
 async def _get_updates(
@@ -570,17 +559,21 @@ async def _upload_ciphertext(
     Accepts either a constructed CDN URL (from upload_param) or a direct
     upload_full_url — both use POST with the raw ciphertext as the body.
     """
-    timeout = aiohttp.ClientTimeout(total=120)
-    async with session.post(upload_url, data=ciphertext, headers={"Content-Type": "application/octet-stream"}, timeout=timeout) as response:
-        if response.status == 200:
-            encrypted_param = response.headers.get("x-encrypted-param")
-            if encrypted_param:
-                await response.read()
-                return encrypted_param
+    # Use asyncio.wait_for() instead of aiohttp ClientTimeout to avoid
+    # "Timeout context manager should be used inside a task" errors when
+    # invoked via asyncio.run_coroutine_threadsafe() from cron jobs.
+    async def _do_upload() -> str:
+        async with session.post(upload_url, data=ciphertext, headers={"Content-Type": "application/octet-stream"}) as response:
+            if response.status == 200:
+                encrypted_param = response.headers.get("x-encrypted-param")
+                if encrypted_param:
+                    await response.read()
+                    return encrypted_param
+                raw = await response.text()
+                raise RuntimeError(f"CDN upload missing x-encrypted-param header: {raw[:200]}")
             raw = await response.text()
-            raise RuntimeError(f"CDN upload missing x-encrypted-param header: {raw[:200]}")
-        raw = await response.text()
-        raise RuntimeError(f"CDN upload HTTP {response.status}: {raw[:200]}")
+            raise RuntimeError(f"CDN upload HTTP {response.status}: {raw[:200]}")
+    return await asyncio.wait_for(_do_upload(), timeout=120)
 
 
 async def _download_bytes(
@@ -589,10 +582,13 @@ async def _download_bytes(
     url: str,
     timeout_seconds: float = 60.0,
 ) -> bytes:
-    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-    async with session.get(url, timeout=timeout) as response:
-        response.raise_for_status()
-        return await response.read()
+    # Use asyncio.wait_for() instead of aiohttp ClientTimeout to avoid
+    # "Timeout context manager should be used inside a task" errors.
+    async def _do_download() -> bytes:
+        async with session.get(url) as response:
+            response.raise_for_status()
+            return await response.read()
+    return await asyncio.wait_for(_do_download(), timeout=timeout_seconds)
 
 
 _WEIXIN_CDN_ALLOWLIST: frozenset[str] = frozenset(
@@ -617,7 +613,7 @@ def _assert_weixin_cdn_url(url: str) -> None:
     except Exception as exc:  # noqa: BLE001
         raise ValueError(f"Unparseable media URL: {url!r}") from exc
 
-    if scheme not in ("http", "https"):
+    if scheme not in {"http", "https"}:
         raise ValueError(
             f"Media URL has disallowed scheme {scheme!r}; only http/https are permitted."
         )
@@ -670,52 +666,6 @@ def _split_table_row(line: str) -> List[str]:
     return [cell.strip() for cell in row.split("|")]
 
 
-def _rewrite_headers_for_weixin(line: str) -> str:
-    match = _HEADER_RE.match(line)
-    if not match:
-        return line.rstrip()
-    level = len(match.group(1))
-    title = match.group(2).strip()
-    if level == 1:
-        return f"【{title}】"
-    return f"**{title}**"
-
-
-def _rewrite_table_block_for_weixin(lines: List[str]) -> str:
-    if len(lines) < 2:
-        return "\n".join(lines)
-    headers = _split_table_row(lines[0])
-    body_rows = [_split_table_row(line) for line in lines[2:] if line.strip()]
-    if not headers or not body_rows:
-        return "\n".join(lines)
-
-    formatted_rows: List[str] = []
-    for row in body_rows:
-        pairs = []
-        for idx, header in enumerate(headers):
-            if idx >= len(row):
-                break
-            label = header or f"Column {idx + 1}"
-            value = row[idx].strip()
-            if value:
-                pairs.append((label, value))
-        if not pairs:
-            continue
-        if len(pairs) == 1:
-            label, value = pairs[0]
-            formatted_rows.append(f"- {label}: {value}")
-            continue
-        if len(pairs) == 2:
-            label, value = pairs[0]
-            other_label, other_value = pairs[1]
-            formatted_rows.append(f"- {label}: {value}")
-            formatted_rows.append(f"  {other_label}: {other_value}")
-            continue
-        summary = " | ".join(f"{label}: {value}" for label, value in pairs)
-        formatted_rows.append(f"- {summary}")
-    return "\n".join(formatted_rows) if formatted_rows else "\n".join(lines)
-
-
 def _normalize_markdown_blocks(content: str) -> str:
     lines = content.splitlines()
     result: List[str] = []
@@ -744,6 +694,46 @@ def _normalize_markdown_blocks(content: str) -> str:
         result.append(line)
 
     return "\n".join(result).strip()
+
+
+def _wrap_copy_friendly_lines_for_weixin(content: str) -> str:
+    """Wrap long display lines that are hard to copy in WeChat clients."""
+    if not content:
+        return content
+
+    wrapped: List[str] = []
+    in_code_block = False
+
+    for raw_line in content.splitlines():
+        line = raw_line.rstrip()
+        stripped = line.strip()
+
+        if _FENCE_RE.match(stripped):
+            in_code_block = not in_code_block
+            wrapped.append(line)
+            continue
+
+        if (
+            in_code_block
+            or len(line) <= WEIXIN_COPY_LINE_WIDTH
+            or not stripped
+            or stripped.startswith("|")
+            or _TABLE_RULE_RE.match(stripped)
+        ):
+            wrapped.append(line)
+            continue
+
+        wrapped_lines = textwrap.wrap(
+            line,
+            width=WEIXIN_COPY_LINE_WIDTH,
+            break_long_words=False,
+            break_on_hyphens=False,
+            replace_whitespace=False,
+            drop_whitespace=True,
+        )
+        wrapped.extend(wrapped_lines or [line])
+
+    return "\n".join(wrapped).strip()
 
 
 def _split_markdown_blocks(content: str) -> List[str]:
@@ -955,7 +945,7 @@ def _extract_text(item_list: List[Dict[str, Any]]) -> str:
             ref = item.get("ref_msg") or {}
             ref_item = ref.get("message_item") or {}
             ref_type = ref_item.get("type")
-            if ref_type in (ITEM_IMAGE, ITEM_VIDEO, ITEM_FILE, ITEM_VOICE):
+            if ref_type in {ITEM_IMAGE, ITEM_VIDEO, ITEM_FILE, ITEM_VOICE}:
                 title = ref.get("title") or ""
                 prefix = f"[引用媒体: {title}]\n" if title else "[引用媒体]\n"
                 return f"{prefix}{text}".strip()
@@ -1059,11 +1049,11 @@ async def qr_login(
         except Exception as _qr_exc:
             print(f"（终端二维码渲染失败: {_qr_exc}，请直接打开上面的二维码链接）")
 
-        deadline = time.time() + timeout_seconds
+        deadline = time.monotonic() + timeout_seconds
         current_base_url = ILINK_BASE_URL
         refresh_count = 0
 
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             try:
                 status_resp = await _api_get(
                     session,
@@ -1148,7 +1138,9 @@ async def qr_login(
 class WeixinAdapter(BasePlatformAdapter):
     """Native Hermes adapter for Weixin personal accounts."""
 
-    MAX_MESSAGE_LENGTH = 4000
+    supports_code_blocks = True  # Weixin renders fenced code blocks
+
+    MAX_MESSAGE_LENGTH = 2000
 
     # WeChat does not support editing sent messages — streaming must use the
     # fallback "send-final-only" path so the cursor (▉) is never left visible.
@@ -1160,223 +1152,103 @@ class WeixinAdapter(BasePlatformAdapter):
         hermes_home = str(get_hermes_home())
         self._hermes_home = hermes_home
         self._token_store = ContextTokenStore(hermes_home)
+        self._typing_cache = TypingTicketCache()
+        self._poll_session: Optional[aiohttp.ClientSession] = None
+        self._send_session: Optional[aiohttp.ClientSession] = None
+        self._poll_task: Optional[asyncio.Task] = None
+        self._dedup = MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS)
 
-        # Multi-account state
-        self._accounts: Dict[str, _WeixinAccountRuntime] = {}
-        self._account_order: List[str] = []
-        self._chat_account: Dict[str, str] = {}
-
-        # Shared global settings
+        self._account_id = str(extra.get("account_id") or os.getenv("WEIXIN_ACCOUNT_ID", "")).strip()
+        self._token = str(config.token or extra.get("token") or os.getenv("WEIXIN_TOKEN", "")).strip()
+        self._base_url = str(extra.get("base_url") or os.getenv("WEIXIN_BASE_URL", ILINK_BASE_URL)).strip().rstrip("/")
         self._cdn_base_url = str(
             extra.get("cdn_base_url") or os.getenv("WEIXIN_CDN_BASE_URL", WEIXIN_CDN_BASE_URL)
         ).strip().rstrip("/")
         self._send_chunk_delay_seconds = float(
-            extra.get("send_chunk_delay_seconds") or os.getenv("WEIXIN_SEND_CHUNK_DELAY_SECONDS", "0.35")
+            extra.get("send_chunk_delay_seconds") or os.getenv("WEIXIN_SEND_CHUNK_DELAY_SECONDS", "1.5")
         )
         self._send_chunk_retries = int(
-            extra.get("send_chunk_retries") or os.getenv("WEIXIN_SEND_CHUNK_RETRIES", "2")
+            extra.get("send_chunk_retries") or os.getenv("WEIXIN_SEND_CHUNK_RETRIES", "4")
         )
         self._send_chunk_retry_delay_seconds = float(
             extra.get("send_chunk_retry_delay_seconds")
             or os.getenv("WEIXIN_SEND_CHUNK_RETRY_DELAY_SECONDS", "1.0")
         )
+        self._send_text_gate = asyncio.Lock()
+        self._rate_limit_circuit_threshold = max(
+            1,
+            int(
+                extra.get("rate_limit_circuit_threshold")
+                or os.getenv("WEIXIN_RATE_LIMIT_CIRCUIT_THRESHOLD", "1")
+            ),
+        )
+        self._rate_limit_circuit_window_seconds = float(
+            extra.get("rate_limit_circuit_window_seconds")
+            or os.getenv("WEIXIN_RATE_LIMIT_CIRCUIT_WINDOW_SECONDS", "30.0")
+        )
+        self._rate_limit_circuit_open_seconds = float(
+            extra.get("rate_limit_circuit_open_seconds")
+            or os.getenv("WEIXIN_RATE_LIMIT_CIRCUIT_OPEN_SECONDS", "30.0")
+        )
+        self._rate_limit_circuit_until = 0.0
+        self._rate_limit_events: List[float] = []
+        self._dm_policy = str(extra.get("dm_policy") or os.getenv("WEIXIN_DM_POLICY", "open")).strip().lower()
+        self._group_policy = str(extra.get("group_policy") or os.getenv("WEIXIN_GROUP_POLICY", "disabled")).strip().lower()
+        allow_from = extra.get("allow_from")
+        if allow_from is None:
+            allow_from = os.getenv("WEIXIN_ALLOWED_USERS", "")
+        group_allow_from = extra.get("group_allow_from")
+        if group_allow_from is None:
+            group_allow_from = os.getenv("WEIXIN_GROUP_ALLOWED_USERS", "")
+        self._allow_from = self._coerce_list(allow_from)
+        self._group_allow_from = self._coerce_list(group_allow_from)
         self._split_multiline_messages = _coerce_bool(
             extra.get("split_multiline_messages")
             or os.getenv("WEIXIN_SPLIT_MULTILINE_MESSAGES"),
             default=False,
         )
 
-        # Global defaults for per-account settings (used as fallback)
-        global_dm_policy = str(extra.get("dm_policy") or os.getenv("WEIXIN_DM_POLICY", "open")).strip().lower()
-        global_group_policy = str(extra.get("group_policy") or os.getenv("WEIXIN_GROUP_POLICY", "disabled")).strip().lower()
-        global_allow_from = self._coerce_list(
-            extra.get("allow_from") if extra.get("allow_from") is not None
-            else os.getenv("WEIXIN_ALLOWED_USERS", "")
+        # Text debounce batching (mirrors Telegram adapter pattern).
+        # iLink delivers messages individually, so rapid multi-message
+        # bursts (forwarded batches, paste-splits) each trigger a
+        # separate agent invocation.  Default 3s delay / 5s split delay
+        # are tuned for iLink's typical delivery cadence.  Tunable via
+        # config.yaml under
+        # ``gateway.platforms.weixin.extra.text_batch_delay_seconds`` /
+        # ``text_batch_split_delay_seconds``.
+        self._text_batch_delay_seconds = self._coerce_float_extra(
+            "text_batch_delay_seconds", 3.0
         )
-        global_group_allow_from = self._coerce_list(
-            extra.get("group_allow_from") if extra.get("group_allow_from") is not None
-            else os.getenv("WEIXIN_GROUP_ALLOWED_USERS", "")
+        self._text_batch_split_delay_seconds = self._coerce_float_extra(
+            "text_batch_split_delay_seconds", 5.0
         )
-        global_base_url = str(extra.get("base_url") or os.getenv("WEIXIN_BASE_URL", ILINK_BASE_URL)).strip().rstrip("/")
+        self._pending_text_batches: Dict[str, MessageEvent] = {}
+        self._pending_text_batch_tasks: Dict[str, asyncio.Task] = {}
 
-        accounts_list = extra.get("accounts")
-        if accounts_list and isinstance(accounts_list, list):
-            # Multi-account mode
-            for entry in accounts_list:
-                if not isinstance(entry, dict):
-                    continue
-                acct = self._parse_account_config(
-                    entry, hermes_home, global_base_url,
-                    global_dm_policy, global_allow_from,
-                    global_group_policy, global_group_allow_from,
-                )
-                if acct:
-                    runtime = _WeixinAccountRuntime(
-                        config=acct,
-                        dedup=MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS),
-                        typing_cache=TypingTicketCache(),
-                    )
-                    self._accounts[acct.account_id] = runtime
-                    self._account_order.append(acct.account_id)
-        else:
-            # Legacy single-account mode
-            account_id = str(extra.get("account_id") or os.getenv("WEIXIN_ACCOUNT_ID", "")).strip()
-            token = str(config.token or extra.get("token") or os.getenv("WEIXIN_TOKEN", "")).strip()
-            base_url = global_base_url
-
-            if account_id and not token:
-                persisted = load_weixin_account(hermes_home, account_id)
-                if persisted:
-                    token = str(persisted.get("token") or "").strip()
-                    base_url = str(persisted.get("base_url") or base_url).strip().rstrip("/")
-
-            if account_id and token:
-                acct = _WeixinAccountConfig(
-                    name="default",
-                    account_id=account_id,
-                    token=token,
-                    base_url=base_url,
-                    cdn_base_url=self._cdn_base_url,
-                    dm_policy=global_dm_policy,
-                    allow_from=global_allow_from,
-                    group_policy=global_group_policy,
-                    group_allow_from=global_group_allow_from,
-                )
-                runtime = _WeixinAccountRuntime(
-                    config=acct,
-                    dedup=MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS),
-                    typing_cache=TypingTicketCache(),
-                )
-                self._accounts[account_id] = runtime
-                self._account_order.append(account_id)
-
-    def _parse_account_config(
-        self,
-        entry: Dict[str, Any],
-        hermes_home: str,
-        default_base_url: str,
-        default_dm_policy: str,
-        default_allow_from: List[str],
-        default_group_policy: str,
-        default_group_allow_from: List[str],
-    ) -> Optional[_WeixinAccountConfig]:
-        account_id = str(entry.get("account_id") or "").strip()
-        token = str(entry.get("token") or "").strip()
-        base_url = str(entry.get("base_url") or default_base_url).strip().rstrip("/")
-
-        if account_id and not token:
-            persisted = load_weixin_account(hermes_home, account_id)
+        if self._account_id and not self._token:
+            persisted = load_weixin_account(hermes_home, self._account_id)
             if persisted:
-                token = str(persisted.get("token") or "").strip()
-                base_url = str(persisted.get("base_url") or base_url).strip().rstrip("/")
+                self._token = str(persisted.get("token") or "").strip()
+                self._base_url = str(persisted.get("base_url") or self._base_url).strip().rstrip("/")
 
-        if not account_id or not token:
-            logger.warning("weixin: skipping account with missing account_id or token: %s", _safe_id(account_id))
-            return None
+    def _coerce_float_extra(self, key: str, default: float) -> float:
+        """Read a float from ``config.extra``, guarding against bad/non-finite values.
 
-        allow_from_val = entry.get("allow_from")
-        group_allow_from_val = entry.get("group_allow_from")
+        The result is fed directly to ``asyncio.sleep()``, so NaN/Inf and
+        unparseable values fall back to ``default``.
+        """
+        import math
 
-        return _WeixinAccountConfig(
-            name=str(entry.get("name") or account_id),
-            account_id=account_id,
-            token=token,
-            base_url=base_url,
-            cdn_base_url=str(entry.get("cdn_base_url") or self._cdn_base_url).strip().rstrip("/"),
-            dm_policy=str(entry.get("dm_policy") or default_dm_policy).strip().lower(),
-            allow_from=self._coerce_list(
-                allow_from_val if allow_from_val is not None else default_allow_from
-            ),
-            group_policy=str(entry.get("group_policy") or default_group_policy).strip().lower(),
-            group_allow_from=self._coerce_list(
-                group_allow_from_val if group_allow_from_val is not None else default_group_allow_from
-            ),
-        )
-
-    # -- Backward-compatible property accessors --
-
-    @property
-    def _primary_runtime(self) -> Optional[_WeixinAccountRuntime]:
-        if self._account_order:
-            return self._accounts.get(self._account_order[0])
-        return None
-
-    @property
-    def _account_id(self) -> str:
-        rt = self._primary_runtime
-        return rt.config.account_id if rt else ""
-
-    @_account_id.setter
-    def _account_id(self, value: str) -> None:
-        rt = self._primary_runtime
-        if rt:
-            object.__setattr__(rt.config, 'account_id', value)
-
-    @property
-    def _token(self) -> str:
-        rt = self._primary_runtime
-        return rt.config.token if rt else ""
-
-    @_token.setter
-    def _token(self, value: str) -> None:
-        rt = self._primary_runtime
-        if rt:
-            object.__setattr__(rt.config, 'token', value)
-
-    @property
-    def _base_url(self) -> str:
-        rt = self._primary_runtime
-        return rt.config.base_url if rt else ILINK_BASE_URL
-
-    @_base_url.setter
-    def _base_url(self, value: str) -> None:
-        rt = self._primary_runtime
-        if rt:
-            object.__setattr__(rt.config, 'base_url', value)
-
-    @property
-    def _session(self) -> Optional[aiohttp.ClientSession]:
-        rt = self._primary_runtime
-        return rt.send_session if rt else None
-
-    @_session.setter
-    def _session(self, value: Optional[aiohttp.ClientSession]) -> None:
-        rt = self._primary_runtime
-        if rt:
-            rt.send_session = value
-
-    @property
-    def _send_session(self) -> Optional[aiohttp.ClientSession]:
-        rt = self._primary_runtime
-        return rt.send_session if rt else None
-
-    @_send_session.setter
-    def _send_session(self, value: Optional[aiohttp.ClientSession]) -> None:
-        rt = self._primary_runtime
-        if rt:
-            rt.send_session = value
-
-    @property
-    def _cdn_base_url(self) -> str:
-        rt = self._primary_runtime
-        return rt.config.cdn_base_url if rt else WEIXIN_CDN_BASE_URL
-
-    @_cdn_base_url.setter
-    def _cdn_base_url(self, value: str) -> None:
-        rt = self._primary_runtime
-        if rt:
-            object.__setattr__(rt.config, 'cdn_base_url', value)
-
-    def _get_account_for_chat(self, chat_id: str) -> Optional[_WeixinAccountRuntime]:
-        """Resolve the account runtime for a given chat_id."""
-        account_id = self._chat_account.get(chat_id)
-        if account_id and account_id in self._accounts:
-            return self._accounts[account_id]
-        # Fallback: if only one account, use it
-        if len(self._account_order) == 1:
-            return self._accounts.get(self._account_order[0])
-        # Fallback: primary account
-        return self._primary_runtime
+        value = self.config.extra.get(key) if getattr(self.config, "extra", None) else None
+        if value is None:
+            return float(default)
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return float(default)
+        if not math.isfinite(parsed) or parsed < 0:
+            return float(default)
+        return parsed
 
     @staticmethod
     def _coerce_list(value: Any) -> List[str]:
@@ -1394,106 +1266,85 @@ class WeixinAdapter(BasePlatformAdapter):
             self._set_fatal_error("weixin_missing_dependency", message, retryable=False)
             logger.warning("[%s] %s", self.name, message)
             return False
-
-        if not self._accounts:
-            message = "Weixin startup failed: no accounts configured"
-            self._set_fatal_error("weixin_no_accounts", message, retryable=False)
+        if not self._token:
+            message = "Weixin startup failed: WEIXIN_TOKEN is required"
+            self._set_fatal_error("weixin_missing_token", message, retryable=False)
+            logger.warning("[%s] %s", self.name, message)
+            return False
+        if not self._account_id:
+            message = "Weixin startup failed: WEIXIN_ACCOUNT_ID is required"
+            self._set_fatal_error("weixin_missing_account", message, retryable=False)
             logger.warning("[%s] %s", self.name, message)
             return False
 
-        from gateway.status import acquire_scoped_lock
+        try:
+            if not self._acquire_platform_lock('weixin-bot-token', self._token, 'Weixin bot token'):
+                return False
+        except Exception as exc:
+            logger.debug("[%s] Token lock unavailable (non-fatal): %s", self.name, exc)
 
-        connected_count = 0
-        for account_id in self._account_order:
-            runtime = self._accounts[account_id]
-            cfg = runtime.config
-
-            # Per-account platform lock
-            lock_scope = f'weixin-bot-token-{_safe_id(account_id)}'
-            try:
-                acquired, existing = acquire_scoped_lock(
-                    lock_scope, cfg.token,
-                    metadata={'platform': self.platform.value},
-                )
-                if not acquired:
-                    owner_pid = existing.get('pid') if isinstance(existing, dict) else None
-                    logger.warning(
-                        "[%s] Skipping account %s: lock held by PID %s",
-                        self.name, cfg.name, owner_pid,
-                    )
-                    continue
-                runtime.lock_scope = lock_scope
-                runtime.lock_identity = cfg.token
-            except Exception as exc:
-                logger.debug("[%s] Token lock unavailable for %s (non-fatal): %s", self.name, cfg.name, exc)
-
-            runtime.poll_session = aiohttp.ClientSession(trust_env=True, connector=_make_ssl_connector())
-            runtime.send_session = aiohttp.ClientSession(trust_env=True, connector=_make_ssl_connector())
-            self._token_store.restore(account_id)
-            runtime.poll_task = asyncio.create_task(
-                self._poll_loop(account_id),
-                name=f"weixin-poll-{cfg.name}",
-            )
-            _LIVE_ADAPTERS[cfg.token] = self
-            connected_count += 1
-            logger.info(
-                "[%s] Connected account=%s name=%s base=%s",
-                self.name, _safe_id(account_id), cfg.name, cfg.base_url,
-            )
-
-        if connected_count == 0:
-            message = "Weixin startup failed: no accounts could connect"
-            self._set_fatal_error("weixin_no_accounts_connected", message, retryable=False)
-            return False
-
+        self._poll_session = aiohttp.ClientSession(trust_env=True, connector=_make_ssl_connector())
+        # Disable aiohttp's built-in ClientTimeout (total=None) to prevent
+        # "Timeout context manager should be used inside a task" errors when
+        # send() is invoked via asyncio.run_coroutine_threadsafe() from cron.
+        # Timeout is managed externally via asyncio.wait_for() in _api_post/_api_get.
+        _no_aiohttp_timeout = aiohttp.ClientTimeout(total=None, connect=None, sock_connect=None, sock_read=None)
+        self._send_session = aiohttp.ClientSession(trust_env=True, connector=_make_ssl_connector(), timeout=_no_aiohttp_timeout)
+        self._token_store.restore(self._account_id)
+        self._poll_task = asyncio.create_task(self._poll_loop(), name="weixin-poll")
         self._mark_connected()
-        logger.info("[%s] %d/%d account(s) connected", self.name, connected_count, len(self._accounts))
+        _LIVE_ADAPTERS[self._token] = self
+        logger.info("[%s] Connected account=%s base=%s", self.name, _safe_id(self._account_id), self._base_url)
+        if self._group_policy != "disabled":
+            logger.warning(
+                "[%s] WEIXIN_GROUP_POLICY=%s is set, but QR-login connects an iLink bot "
+                "identity (e.g. ...@im.bot) which typically cannot be invited into ordinary "
+                "WeChat groups. iLink usually does not deliver ordinary-group events for "
+                "these accounts, so group messages may never reach Hermes regardless of this "
+                "policy. If group delivery doesn't work, the limitation is on the iLink side, "
+                "not in Hermes.",
+                self.name,
+                self._group_policy,
+            )
         return True
 
     async def disconnect(self) -> None:
+        _LIVE_ADAPTERS.pop(self._token, None)
         self._running = False
-        from gateway.status import release_scoped_lock
-
-        for account_id, runtime in self._accounts.items():
-            _LIVE_ADAPTERS.pop(runtime.config.token, None)
-            if runtime.poll_task and not runtime.poll_task.done():
-                runtime.poll_task.cancel()
-                try:
-                    await runtime.poll_task
-                except asyncio.CancelledError:
-                    pass
-            runtime.poll_task = None
-            if runtime.poll_session and not runtime.poll_session.closed:
-                await runtime.poll_session.close()
-            runtime.poll_session = None
-            if runtime.send_session and not runtime.send_session.closed:
-                await runtime.send_session.close()
-            runtime.send_session = None
-            if runtime.lock_scope and runtime.lock_identity:
-                release_scoped_lock(runtime.lock_scope, runtime.lock_identity)
-                runtime.lock_scope = None
-                runtime.lock_identity = None
+        for task in self._pending_text_batch_tasks.values():
+            if not task.done():
+                task.cancel()
+        self._pending_text_batches.clear()
+        self._pending_text_batch_tasks.clear()
+        if self._poll_task and not self._poll_task.done():
+            self._poll_task.cancel()
+            try:
+                await self._poll_task
+            except asyncio.CancelledError:
+                pass
+        self._poll_task = None
+        if self._poll_session and not self._poll_session.closed:
+            await self._poll_session.close()
+        self._poll_session = None
+        if self._send_session and not self._send_session.closed:
+            await self._send_session.close()
+        self._send_session = None
+        self._release_platform_lock()
         self._mark_disconnected()
         logger.info("[%s] Disconnected", self.name)
 
-    def _release_platform_lock(self) -> None:
-        """Override: locks are managed per-account in disconnect()."""
-        pass
-
-    async def _poll_loop(self, account_id: str) -> None:
-        runtime = self._accounts[account_id]
-        cfg = runtime.config
-        assert runtime.poll_session is not None
-        sync_buf = _load_sync_buf(self._hermes_home, account_id)
+    async def _poll_loop(self) -> None:
+        assert self._poll_session is not None
+        sync_buf = _load_sync_buf(self._hermes_home, self._account_id)
         timeout_ms = LONG_POLL_TIMEOUT_MS
         consecutive_failures = 0
 
         while self._running:
             try:
                 response = await _get_updates(
-                    runtime.poll_session,
-                    base_url=cfg.base_url,
-                    token=cfg.token,
+                    self._poll_session,
+                    base_url=self._base_url,
+                    token=self._token,
                     sync_buf=sync_buf,
                     timeout_ms=timeout_ms,
                 )
@@ -1503,16 +1354,17 @@ class WeixinAdapter(BasePlatformAdapter):
 
                 ret = response.get("ret", 0)
                 errcode = response.get("errcode", 0)
-                if ret not in (0, None) or errcode not in (0, None):
-                    if ret == SESSION_EXPIRED_ERRCODE or errcode == SESSION_EXPIRED_ERRCODE:
-                        logger.error("[%s/%s] Session expired; pausing for 10 minutes", self.name, cfg.name)
+                if ret not in {0, None} or errcode not in {0, None}:
+                    if (ret == SESSION_EXPIRED_ERRCODE or errcode == SESSION_EXPIRED_ERRCODE
+                            or _is_stale_session_ret(ret, errcode, response.get("errmsg"))):
+                        logger.error("[%s] Session expired; pausing for 10 minutes", self.name)
                         await asyncio.sleep(600)
                         consecutive_failures = 0
                         continue
                     consecutive_failures += 1
                     logger.warning(
-                        "[%s/%s] getUpdates failed ret=%s errcode=%s errmsg=%s (%d/%d)",
-                        self.name, cfg.name,
+                        "[%s] getUpdates failed ret=%s errcode=%s errmsg=%s (%d/%d)",
+                        self.name,
                         ret,
                         errcode,
                         response.get("errmsg", ""),
@@ -1528,67 +1380,69 @@ class WeixinAdapter(BasePlatformAdapter):
                 new_sync_buf = str(response.get("get_updates_buf") or "")
                 if new_sync_buf:
                     sync_buf = new_sync_buf
-                    _save_sync_buf(self._hermes_home, account_id, sync_buf)
+                    _save_sync_buf(self._hermes_home, self._account_id, sync_buf)
 
                 for message in response.get("msgs") or []:
-                    asyncio.create_task(self._process_message_safe(account_id, message))
+                    asyncio.create_task(self._process_message_safe(message))
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 consecutive_failures += 1
-                logger.error("[%s/%s] poll error (%d/%d): %s", self.name, cfg.name, consecutive_failures, MAX_CONSECUTIVE_FAILURES, exc)
+                logger.error("[%s] poll error (%d/%d): %s", self.name, consecutive_failures, MAX_CONSECUTIVE_FAILURES, exc)
                 await asyncio.sleep(BACKOFF_DELAY_SECONDS if consecutive_failures >= MAX_CONSECUTIVE_FAILURES else RETRY_DELAY_SECONDS)
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
                     consecutive_failures = 0
 
-    async def _process_message_safe(self, account_id: str, message: Dict[str, Any]) -> None:
+    async def _process_message_safe(self, message: Dict[str, Any]) -> None:
         try:
-            await self._process_message(account_id, message)
+            await self._process_message(message)
         except Exception as exc:
             logger.error("[%s] unhandled inbound error from=%s: %s", self.name, _safe_id(message.get("from_user_id")), exc, exc_info=True)
 
-    async def _process_message(self, account_id: str, message: Dict[str, Any]) -> None:
-        runtime = self._accounts[account_id]
-        cfg = runtime.config
-        assert runtime.poll_session is not None
+    async def _process_message(self, message: Dict[str, Any]) -> None:
+        assert self._poll_session is not None
         sender_id = str(message.get("from_user_id") or "").strip()
         if not sender_id:
             return
-        if sender_id == account_id:
+        if sender_id == self._account_id:
             return
 
         message_id = str(message.get("message_id") or "").strip()
-        if message_id and runtime.dedup.is_duplicate(message_id):
+        if message_id and self._dedup.is_duplicate(message_id):
             return
 
-        chat_type, effective_chat_id = _guess_chat_type(message, account_id)
+        # Secondary content-fingerprint dedup for text messages
+        item_list = message.get("item_list") or []
+        text = _extract_text(item_list)
+        if text:
+            content_key = f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"
+            if self._dedup.is_duplicate(content_key):
+                logger.debug("[%s] Content-dedup: skipping duplicate message from %s", self.name, sender_id)
+                return
+
+        chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
         if chat_type == "group":
-            if cfg.group_policy == "disabled":
+            if self._group_policy == "disabled":
                 return
-            if cfg.group_policy == "allowlist" and effective_chat_id not in cfg.group_allow_from:
+            if self._group_policy == "allowlist" and effective_chat_id not in self._group_allow_from:
                 return
-        elif not self._is_dm_allowed(sender_id, cfg):
+        elif not self._is_dm_allowed(sender_id):
             return
-
-        # Track which account owns this chat
-        self._chat_account[effective_chat_id] = account_id
 
         context_token = str(message.get("context_token") or "").strip()
         if context_token:
-            self._token_store.set(account_id, sender_id, context_token)
-        asyncio.create_task(self._maybe_fetch_typing_ticket(account_id, sender_id, context_token or None))
+            self._token_store.set(self._account_id, sender_id, context_token)
+        asyncio.create_task(self._maybe_fetch_typing_ticket(sender_id, context_token or None))
 
-        item_list = message.get("item_list") or []
-        text = _extract_text(item_list)
         media_paths: List[str] = []
         media_types: List[str] = []
 
         for item in item_list:
-            await self._collect_media(account_id, item, media_paths, media_types)
+            await self._collect_media(item, media_paths, media_types)
             ref_message = item.get("ref_msg") or {}
             ref_item = ref_message.get("message_item")
             if isinstance(ref_item, dict):
-                await self._collect_media(account_id, ref_item, media_paths, media_types)
+                await self._collect_media(ref_item, media_paths, media_types)
 
         if not text and not media_paths:
             return
@@ -1598,7 +1452,6 @@ class WeixinAdapter(BasePlatformAdapter):
             chat_type=chat_type,
             user_id=sender_id,
             user_name=sender_id,
-            user_id_alt=account_id,
         )
         event = MessageEvent(
             text=text,
@@ -1610,52 +1463,118 @@ class WeixinAdapter(BasePlatformAdapter):
             media_types=media_types,
             timestamp=datetime.now(),
         )
-        logger.info("[%s] inbound from=%s type=%s account=%s media=%d", self.name, _safe_id(sender_id), source.chat_type, cfg.name, len(media_paths))
-        await self.handle_message(event)
+        logger.info("[%s] inbound from=%s type=%s media=%d", self.name, _safe_id(sender_id), source.chat_type, len(media_paths))
+        if event.message_type == MessageType.TEXT:
+            self._enqueue_text_event(event)
+        else:
+            await self.handle_message(event)
 
-    def _is_dm_allowed(self, sender_id: str, cfg: Optional[_WeixinAccountConfig] = None) -> bool:
-        if cfg is None:
-            rt = self._primary_runtime
-            cfg = rt.config if rt else None
-        if cfg is None:
+    def _is_dm_allowed(self, sender_id: str) -> bool:
+        if self._dm_policy == "disabled":
             return False
-        if cfg.dm_policy == "disabled":
-            return False
-        if cfg.dm_policy == "allowlist":
-            return sender_id in cfg.allow_from
+        if self._dm_policy == "allowlist":
+            return sender_id in self._allow_from
         return True
 
-    async def _collect_media(self, account_id: str, item: Dict[str, Any], media_paths: List[str], media_types: List[str]) -> None:
+    @property
+    def enforces_own_access_policy(self) -> bool:
+        """Weixin gates DM/group access at intake via dm_policy/group_policy."""
+        return True
+
+    # ------------------------------------------------------------------
+    # Text debounce batching
+    # ------------------------------------------------------------------
+
+    _SPLIT_THRESHOLD = 1800  # iLink chunks at ~2048 chars
+
+    def _text_batch_key(self, event: MessageEvent) -> str:
+        """Session-scoped key for text message batching."""
+        from gateway.session import build_session_key
+        return build_session_key(
+            event.source,
+            group_sessions_per_user=self.config.extra.get("group_sessions_per_user", True),
+            thread_sessions_per_user=self.config.extra.get("thread_sessions_per_user", False),
+        )
+
+    def _enqueue_text_event(self, event: MessageEvent) -> None:
+        """Buffer a text event and reset the flush timer.
+
+        When users forward multiple messages or send rapid-fire texts
+        via WeChat, each arrives as a separate iLink message. This
+        concatenates them and waits for a short quiet period before
+        dispatching the combined message.
+        """
+        key = self._text_batch_key(event)
+        existing = self._pending_text_batches.get(key)
+        chunk_len = len(event.text or "")
+        if existing is None:
+            event._last_chunk_len = chunk_len  # type: ignore[attr-defined]
+            self._pending_text_batches[key] = event
+        else:
+            if event.text:
+                existing.text = f"{existing.text}\n{event.text}" if existing.text else event.text
+            existing._last_chunk_len = chunk_len  # type: ignore[attr-defined]
+            if event.media_urls:
+                existing.media_urls.extend(event.media_urls)
+                existing.media_types.extend(event.media_types)
+
+        prior_task = self._pending_text_batch_tasks.get(key)
+        if prior_task and not prior_task.done():
+            prior_task.cancel()
+        self._pending_text_batch_tasks[key] = asyncio.create_task(
+            self._flush_text_batch(key)
+        )
+
+    async def _flush_text_batch(self, key: str) -> None:
+        """Wait for quiet period then dispatch aggregated text."""
+        current_task = asyncio.current_task()
+        try:
+            pending = self._pending_text_batches.get(key)
+            last_len = getattr(pending, "_last_chunk_len", 0) if pending else 0
+            if last_len >= self._SPLIT_THRESHOLD:
+                delay = self._text_batch_split_delay_seconds
+            else:
+                delay = self._text_batch_delay_seconds
+            await asyncio.sleep(delay)
+            if self._pending_text_batch_tasks.get(key) is not current_task:
+                return
+            event = self._pending_text_batches.pop(key, None)
+            if not event:
+                return
+            await self.handle_message(event)
+        finally:
+            if self._pending_text_batch_tasks.get(key) is current_task:
+                self._pending_text_batch_tasks.pop(key, None)
+
+    async def _collect_media(self, item: Dict[str, Any], media_paths: List[str], media_types: List[str]) -> None:
         item_type = item.get("type")
         if item_type == ITEM_IMAGE:
-            path = await self._download_image(account_id, item)
+            path = await self._download_image(item)
             if path:
                 media_paths.append(path)
                 media_types.append("image/jpeg")
         elif item_type == ITEM_VIDEO:
-            path = await self._download_video(account_id, item)
+            path = await self._download_video(item)
             if path:
                 media_paths.append(path)
                 media_types.append("video/mp4")
         elif item_type == ITEM_FILE:
-            path, mime = await self._download_file(account_id, item)
+            path, mime = await self._download_file(item)
             if path:
                 media_paths.append(path)
                 media_types.append(mime)
         elif item_type == ITEM_VOICE:
-            voice_path = await self._download_voice(account_id, item)
+            voice_path = await self._download_voice(item)
             if voice_path:
                 media_paths.append(voice_path)
                 media_types.append("audio/silk")
 
-    async def _download_image(self, account_id: str, item: Dict[str, Any]) -> Optional[str]:
-        runtime = self._accounts[account_id]
-        cfg = runtime.config
+    async def _download_image(self, item: Dict[str, Any]) -> Optional[str]:
         media = _media_reference(item, "image_item")
         try:
             data = await _download_and_decrypt_media(
-                runtime.poll_session,
-                cdn_base_url=cfg.cdn_base_url,
+                self._poll_session,
+                cdn_base_url=self._cdn_base_url,
                 encrypted_query_param=media.get("encrypt_query_param"),
                 aes_key_b64=(item.get("image_item") or {}).get("aeskey")
                 and base64.b64encode(bytes.fromhex(str((item.get("image_item") or {}).get("aeskey")))).decode("ascii")
@@ -1668,14 +1587,12 @@ class WeixinAdapter(BasePlatformAdapter):
             logger.warning("[%s] image download failed: %s", self.name, exc)
             return None
 
-    async def _download_video(self, account_id: str, item: Dict[str, Any]) -> Optional[str]:
-        runtime = self._accounts[account_id]
-        cfg = runtime.config
+    async def _download_video(self, item: Dict[str, Any]) -> Optional[str]:
         media = _media_reference(item, "video_item")
         try:
             data = await _download_and_decrypt_media(
-                runtime.poll_session,
-                cdn_base_url=cfg.cdn_base_url,
+                self._poll_session,
+                cdn_base_url=self._cdn_base_url,
                 encrypted_query_param=media.get("encrypt_query_param"),
                 aes_key_b64=media.get("aes_key"),
                 full_url=media.get("full_url"),
@@ -1686,17 +1603,15 @@ class WeixinAdapter(BasePlatformAdapter):
             logger.warning("[%s] video download failed: %s", self.name, exc)
             return None
 
-    async def _download_file(self, account_id: str, item: Dict[str, Any]) -> Tuple[Optional[str], str]:
-        runtime = self._accounts[account_id]
-        cfg = runtime.config
+    async def _download_file(self, item: Dict[str, Any]) -> Tuple[Optional[str], str]:
         file_item = item.get("file_item") or {}
         media = file_item.get("media") or {}
         filename = str(file_item.get("file_name") or "document.bin")
         mime = _mime_from_filename(filename)
         try:
             data = await _download_and_decrypt_media(
-                runtime.poll_session,
-                cdn_base_url=cfg.cdn_base_url,
+                self._poll_session,
+                cdn_base_url=self._cdn_base_url,
                 encrypted_query_param=media.get("encrypt_query_param"),
                 aes_key_b64=media.get("aes_key"),
                 full_url=media.get("full_url"),
@@ -1707,17 +1622,15 @@ class WeixinAdapter(BasePlatformAdapter):
             logger.warning("[%s] file download failed: %s", self.name, exc)
             return None, mime
 
-    async def _download_voice(self, account_id: str, item: Dict[str, Any]) -> Optional[str]:
-        runtime = self._accounts[account_id]
-        cfg = runtime.config
+    async def _download_voice(self, item: Dict[str, Any]) -> Optional[str]:
         voice_item = item.get("voice_item") or {}
         media = voice_item.get("media") or {}
         if voice_item.get("text"):
             return None
         try:
             data = await _download_and_decrypt_media(
-                runtime.poll_session,
-                cdn_base_url=cfg.cdn_base_url,
+                self._poll_session,
+                cdn_base_url=self._cdn_base_url,
                 encrypted_query_param=media.get("encrypt_query_param"),
                 aes_key_b64=media.get("aes_key"),
                 full_url=media.get("full_url"),
@@ -1728,24 +1641,22 @@ class WeixinAdapter(BasePlatformAdapter):
             logger.warning("[%s] voice download failed: %s", self.name, exc)
             return None
 
-    async def _maybe_fetch_typing_ticket(self, account_id: str, user_id: str, context_token: Optional[str]) -> None:
-        runtime = self._accounts[account_id]
-        cfg = runtime.config
-        if not runtime.poll_session or not cfg.token:
+    async def _maybe_fetch_typing_ticket(self, user_id: str, context_token: Optional[str]) -> None:
+        if not self._poll_session or not self._token:
             return
-        if runtime.typing_cache.get(user_id):
+        if self._typing_cache.get(user_id):
             return
         try:
             response = await _get_config(
-                runtime.poll_session,
-                base_url=cfg.base_url,
-                token=cfg.token,
+                self._poll_session,
+                base_url=self._base_url,
+                token=self._token,
                 user_id=user_id,
                 context_token=context_token,
             )
             typing_ticket = str(response.get("typing_ticket") or "")
             if typing_ticket:
-                runtime.typing_cache.set(user_id, typing_ticket)
+                self._typing_cache.set(user_id, typing_ticket)
         except Exception as exc:
             logger.debug("[%s] getConfig failed for %s: %s", self.name, _safe_id(user_id), exc)
 
@@ -1754,25 +1665,79 @@ class WeixinAdapter(BasePlatformAdapter):
             content, self.MAX_MESSAGE_LENGTH, self._split_multiline_messages,
         )
 
+    def _rate_limit_cooldown_remaining(self) -> float:
+        return max(0.0, self._rate_limit_circuit_until - time.monotonic())
+
+    def _rate_limit_error(self) -> RuntimeError:
+        return RuntimeError(
+            f"iLink sendmessage rate limited; cooldown active for {self._rate_limit_cooldown_remaining():.1f}s"
+        )
+
+    def _open_rate_limit_circuit(self) -> None:
+        if self._rate_limit_circuit_open_seconds <= 0:
+            return
+        self._rate_limit_circuit_until = max(
+            self._rate_limit_circuit_until,
+            time.monotonic() + self._rate_limit_circuit_open_seconds,
+        )
+
+    def _record_rate_limit_event(self) -> bool:
+        """Record a genuine iLink rate limit and return True if breaker opened."""
+        now = time.monotonic()
+        window_start = now - self._rate_limit_circuit_window_seconds
+        self._rate_limit_events = [ts for ts in self._rate_limit_events if ts >= window_start]
+        self._rate_limit_events.append(now)
+        if len(self._rate_limit_events) >= self._rate_limit_circuit_threshold:
+            self._open_rate_limit_circuit()
+            return self._rate_limit_cooldown_remaining() > 0
+        return False
+
+    def _reset_rate_limit_circuit(self) -> None:
+        self._rate_limit_events.clear()
+        self._rate_limit_circuit_until = 0.0
+
     async def _send_text_chunk(
         self,
         *,
-        runtime: _WeixinAccountRuntime,
         chat_id: str,
         chunk: str,
         context_token: Optional[str],
         client_id: str,
     ) -> None:
-        """Send a single text chunk with per-chunk retry and backoff."""
-        cfg = runtime.config
+        """Send a single text chunk with per-chunk retry and backoff.
+
+        On session-expired errors (errcode -14), automatically retries
+        *without* ``context_token`` — iLink accepts tokenless sends as a
+        degraded fallback, which keeps cron-initiated push messages working
+        even when no user message has refreshed the session recently.
+        """
+        async with self._send_text_gate:
+            await self._send_text_chunk_locked(
+                chat_id=chat_id,
+                chunk=chunk,
+                context_token=context_token,
+                client_id=client_id,
+            )
+
+    async def _send_text_chunk_locked(
+        self,
+        *,
+        chat_id: str,
+        chunk: str,
+        context_token: Optional[str],
+        client_id: str,
+    ) -> None:
+        """Send a text chunk while holding the adapter-wide outbound text gate."""
         last_error: Optional[Exception] = None
         retried_without_token = False
         for attempt in range(self._send_chunk_retries + 1):
+            if self._rate_limit_cooldown_remaining() > 0:
+                raise self._rate_limit_error()
             try:
                 resp = await _send_message(
-                    runtime.send_session,
-                    base_url=cfg.base_url,
-                    token=cfg.token,
+                    self._send_session,
+                    base_url=self._base_url,
+                    token=self._token,
                     to=chat_id,
                     text=chunk,
                     context_token=context_token,
@@ -1782,27 +1747,54 @@ class WeixinAdapter(BasePlatformAdapter):
                 if resp and isinstance(resp, dict):
                     ret = resp.get("ret")
                     errcode = resp.get("errcode")
-                    if (ret is not None and ret not in (0,)) or (errcode is not None and errcode not in (0,)):
+                    if (ret is not None and ret not in {0,}) or (errcode is not None and errcode not in {0,}):
                         is_session_expired = (
                             ret == SESSION_EXPIRED_ERRCODE
                             or errcode == SESSION_EXPIRED_ERRCODE
+                            or _is_stale_session_ret(ret, errcode, resp.get("errmsg"))
                         )
                         # Session expired — strip token and retry once
                         if is_session_expired and not retried_without_token and context_token:
                             retried_without_token = True
                             context_token = None
                             self._token_store._cache.pop(
-                                self._token_store._key(cfg.account_id, chat_id), None
+                                self._token_store._key(self._account_id, chat_id), None
                             )
                             logger.warning(
                                 "[%s] session expired for %s; retrying without context_token",
                                 self.name, _safe_id(chat_id),
                             )
                             continue
+                        # Rate limit (-2) — backoff and retry
+                        is_rate_limited = (
+                            ret == RATE_LIMIT_ERRCODE
+                            or errcode == RATE_LIMIT_ERRCODE
+                        )
+                        if is_rate_limited:
+                            errmsg = resp.get("errmsg") or resp.get("msg") or "rate limited"
+                            # Record the error so we raise a descriptive
+                            # RuntimeError (instead of AssertionError) if the
+                            # loop exhausts with the server still rate-limiting.
+                            last_error = RuntimeError(
+                                f"iLink sendmessage rate limited: ret={ret} errcode={errcode} errmsg={errmsg}"
+                            )
+                            if self._record_rate_limit_event():
+                                last_error = self._rate_limit_error()
+                                break
+                            if attempt >= self._send_chunk_retries:
+                                break
+                            wait = self._send_chunk_retry_delay_seconds * 3  # 3x backoff for rate limit
+                            logger.warning(
+                                "[%s] rate limited for %s; backing off %.1fs before retry",
+                                self.name, _safe_id(chat_id), wait,
+                            )
+                            await asyncio.sleep(wait)
+                            continue
                         errmsg = resp.get("errmsg") or resp.get("msg") or "unknown error"
                         raise RuntimeError(
                             f"iLink sendmessage error: ret={ret} errcode={errcode} errmsg={errmsg}"
                         )
+                self._reset_rate_limit_circuit()
                 return
             except Exception as exc:
                 last_error = exc
@@ -1830,19 +1822,19 @@ class WeixinAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        runtime = self._get_account_for_chat(chat_id)
-        if not runtime or not runtime.send_session or not runtime.config.token:
+        if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
-        cfg = runtime.config
-        context_token = self._token_store.get(cfg.account_id, chat_id)
+        context_token = self._token_store.get(self._account_id, chat_id)
         last_message_id: Optional[str] = None
 
         # Extract MEDIA: tags and bare local file paths before text delivery.
         media_files, cleaned_content = self.extract_media(content)
+        media_files = self.filter_media_delivery_paths(media_files)
         _, image_cleaned = self.extract_images(cleaned_content)
         local_files, final_content = self.extract_local_files(image_cleaned)
+        local_files = self.filter_local_delivery_paths(local_files)
 
-        _AUDIO_EXTS = {".ogg", ".opus", ".mp3", ".wav", ".m4a"}
+        _AUDIO_EXTS = {".ogg", ".opus", ".mp3", ".wav", ".m4a", ".flac"}
         _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
         _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
@@ -1877,7 +1869,6 @@ class WeixinAdapter(BasePlatformAdapter):
             for idx, chunk in enumerate(chunks):
                 client_id = f"hermes-weixin-{uuid.uuid4().hex}"
                 await self._send_text_chunk(
-                    runtime=runtime,
                     chat_id=chat_id,
                     chunk=chunk,
                     context_token=context_token,
@@ -1891,18 +1882,54 @@ class WeixinAdapter(BasePlatformAdapter):
             logger.error("[%s] send failed to=%s: %s", self.name, _safe_id(chat_id), exc)
             return SendResult(success=False, error=str(exc))
 
+    async def _ensure_typing_ticket(self, chat_id: str) -> Optional[str]:
+        """Return a valid typing ticket, refreshing from getConfig if expired.
+
+        The iLink typing ticket has a 600-second TTL.  When a long-running
+        session exceeds that window the cached ticket evicts, and both
+        ``send_typing`` and ``stop_typing`` silently no-op — leaving the
+        WeChat client stuck showing the typing indicator forever.  This
+        method transparently refreshes the ticket so the stop signal can
+        always be delivered.
+        """
+        ticket = self._typing_cache.get(chat_id)
+        if ticket:
+            return ticket
+        if not self._send_session or not self._token:
+            return None
+        # Ticket expired or never fetched — refresh via getConfig.
+        # Use the most recent context_token for this peer if available.
+        context_token = self._token_store.get(self._account_id, chat_id)
+        try:
+            response = await _get_config(
+                self._send_session,
+                base_url=self._base_url,
+                token=self._token,
+                user_id=chat_id,
+                context_token=context_token,
+            )
+            typing_ticket = str(response.get("typing_ticket") or "")
+            if typing_ticket:
+                self._typing_cache.set(chat_id, typing_ticket)
+                return typing_ticket
+        except Exception as exc:
+            logger.debug(
+                "[%s] typing ticket refresh failed for %s: %s",
+                self.name, _safe_id(chat_id), exc,
+            )
+        return None
+
     async def send_typing(self, chat_id: str, metadata: Optional[Dict[str, Any]] = None) -> None:
-        runtime = self._get_account_for_chat(chat_id)
-        if not runtime or not runtime.send_session or not runtime.config.token:
+        if not self._send_session or not self._token:
             return
-        typing_ticket = runtime.typing_cache.get(chat_id)
+        typing_ticket = await self._ensure_typing_ticket(chat_id)
         if not typing_ticket:
             return
         try:
             await _send_typing(
-                runtime.send_session,
-                base_url=runtime.config.base_url,
-                token=runtime.config.token,
+                self._send_session,
+                base_url=self._base_url,
+                token=self._token,
                 to_user_id=chat_id,
                 typing_ticket=typing_ticket,
                 status=TYPING_START,
@@ -1911,17 +1938,16 @@ class WeixinAdapter(BasePlatformAdapter):
             logger.debug("[%s] typing start failed for %s: %s", self.name, _safe_id(chat_id), exc)
 
     async def stop_typing(self, chat_id: str) -> None:
-        runtime = self._get_account_for_chat(chat_id)
-        if not runtime or not runtime.send_session or not runtime.config.token:
+        if not self._send_session or not self._token:
             return
-        typing_ticket = runtime.typing_cache.get(chat_id)
+        typing_ticket = await self._ensure_typing_ticket(chat_id)
         if not typing_ticket:
             return
         try:
             await _send_typing(
-                runtime.send_session,
-                base_url=runtime.config.base_url,
-                token=runtime.config.token,
+                self._send_session,
+                base_url=self._base_url,
+                token=self._token,
                 to_user_id=chat_id,
                 typing_ticket=typing_ticket,
                 status=TYPING_STOP,
@@ -1982,11 +2008,10 @@ class WeixinAdapter(BasePlatformAdapter):
         **kwargs,
     ) -> SendResult:
         del file_name, reply_to, metadata, kwargs
-        runtime = self._get_account_for_chat(chat_id)
-        if not runtime or not runtime.send_session or not runtime.config.token:
+        if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
         try:
-            message_id = await self._send_file(runtime, chat_id, file_path, caption or "")
+            message_id = await self._send_file(chat_id, file_path, caption or "")
             return SendResult(success=True, message_id=message_id)
         except Exception as exc:
             logger.error("[%s] send_document failed to=%s: %s", self.name, _safe_id(chat_id), exc)
@@ -2000,11 +2025,10 @@ class WeixinAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        runtime = self._get_account_for_chat(chat_id)
-        if not runtime or not runtime.send_session or not runtime.config.token:
+        if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
         try:
-            message_id = await self._send_file(runtime, chat_id, video_path, caption or "")
+            message_id = await self._send_file(chat_id, video_path, caption or "")
             return SendResult(success=True, message_id=message_id)
         except Exception as exc:
             logger.error("[%s] send_video failed to=%s: %s", self.name, _safe_id(chat_id), exc)
@@ -2018,14 +2042,15 @@ class WeixinAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        runtime = self._get_account_for_chat(chat_id)
-        if not runtime or not runtime.send_session or not runtime.config.token:
+        if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
 
+        # Native outbound Weixin voice bubbles are not proven-working in the
+        # upstream reference implementation. Prefer a reliable file attachment
+        # fallback so users at least receive playable audio, even for .silk.
         fallback_caption = caption or "[voice message as attachment]"
         try:
             message_id = await self._send_file(
-                runtime,
                 chat_id,
                 audio_path,
                 fallback_caption,
@@ -2042,28 +2067,27 @@ class WeixinAdapter(BasePlatformAdapter):
         if not is_safe_url(url):
             raise ValueError(f"Blocked unsafe URL (SSRF protection): {url}")
 
-        # Use any available send_session for remote downloads
-        rt = self._primary_runtime
-        session = rt.send_session if rt else None
-        assert session is not None
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as response:
-            response.raise_for_status()
-            data = await response.read()
-            suffix = Path(url.split("?", 1)[0]).suffix or ".bin"
+        assert self._send_session is not None
+        # Use asyncio.wait_for() instead of aiohttp ClientTimeout to avoid
+        # "Timeout context manager should be used inside a task" errors.
+        async def _do_fetch():
+            async with self._send_session.get(url) as response:
+                response.raise_for_status()
+                return await response.read()
+        data = await asyncio.wait_for(_do_fetch(), timeout=30)
+        suffix = Path(url.split("?", 1)[0]).suffix or ".bin"
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as handle:
             handle.write(data)
             return handle.name
 
     async def _send_file(
         self,
-        runtime: _WeixinAccountRuntime,
         chat_id: str,
         path: str,
         caption: str,
         force_file_attachment: bool = False,
     ) -> str:
-        cfg = runtime.config
-        assert runtime.send_session is not None and cfg.token is not None
+        assert self._send_session is not None and self._token is not None
         plaintext = Path(path).read_bytes()
         media_type, item_builder = self._outbound_media_builder(path, force_file_attachment=force_file_attachment)
         filekey = secrets.token_hex(16)
@@ -2071,9 +2095,9 @@ class WeixinAdapter(BasePlatformAdapter):
         rawsize = len(plaintext)
         rawfilemd5 = hashlib.md5(plaintext).hexdigest()
         upload_response = await _get_upload_url(
-            runtime.send_session,
-            base_url=cfg.base_url,
-            token=cfg.token,
+            self._send_session,
+            base_url=self._base_url,
+            token=self._token,
             to_user_id=chat_id,
             media_type=media_type,
             filekey=filekey,
@@ -2086,19 +2110,25 @@ class WeixinAdapter(BasePlatformAdapter):
         upload_full_url = str(upload_response.get("upload_full_url") or "")
         ciphertext = _aes128_ecb_encrypt(plaintext, aes_key)
 
+        # Prefer upload_full_url (direct CDN), fall back to constructed CDN URL
+        # from upload_param.  Both paths use POST — the old PUT for
+        # upload_full_url caused 404s on the WeChat CDN.
         if upload_full_url:
             upload_url = upload_full_url
         elif upload_param:
-            upload_url = _cdn_upload_url(cfg.cdn_base_url, upload_param, filekey)
+            upload_url = _cdn_upload_url(self._cdn_base_url, upload_param, filekey)
         else:
             raise RuntimeError(f"getUploadUrl returned neither upload_param nor upload_full_url: {upload_response}")
 
         encrypted_query_param = await _upload_ciphertext(
-            runtime.send_session,
+            self._send_session,
             ciphertext=ciphertext,
             upload_url=upload_url,
         )
-        context_token = self._token_store.get(cfg.account_id, chat_id)
+        context_token = self._token_store.get(self._account_id, chat_id)
+        # The iLink API expects aes_key as base64(hex_string), not base64(raw_bytes).
+        # Sending base64(raw_bytes) causes images to show as grey boxes on the
+        # receiver side because the decryption key doesn't match.
         aes_key_for_api = base64.b64encode(aes_key.hex().encode("ascii")).decode("ascii")
         item_kwargs = {
             "encrypt_query_param": encrypted_query_param,
@@ -2118,9 +2148,9 @@ class WeixinAdapter(BasePlatformAdapter):
         if caption:
             last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
             await _send_message(
-                runtime.send_session,
-                base_url=cfg.base_url,
-                token=cfg.token,
+                self._send_session,
+                base_url=self._base_url,
+                token=self._token,
                 to=chat_id,
                 text=self.format_message(caption),
                 context_token=context_token,
@@ -2129,8 +2159,8 @@ class WeixinAdapter(BasePlatformAdapter):
 
         last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
         await _api_post(
-            runtime.send_session,
-            base_url=cfg.base_url,
+            self._send_session,
+            base_url=self._base_url,
             endpoint=EP_SEND_MESSAGE,
             payload={
                 "msg": {
@@ -2143,7 +2173,7 @@ class WeixinAdapter(BasePlatformAdapter):
                     **({"context_token": context_token} if context_token else {}),
                 }
             },
-            token=cfg.token,
+            token=self._token,
             timeout_ms=API_TIMEOUT_MS,
         )
         return last_message_id
@@ -2224,7 +2254,7 @@ class WeixinAdapter(BasePlatformAdapter):
     def format_message(self, content: Optional[str]) -> str:
         if content is None:
             return ""
-        return _normalize_markdown_blocks(content)
+        return _wrap_copy_friendly_lines_for_weixin(_normalize_markdown_blocks(content))
 
 
 async def send_weixin_direct(
@@ -2234,69 +2264,30 @@ async def send_weixin_direct(
     chat_id: str,
     message: str,
     media_files: Optional[List[Tuple[str, bool]]] = None,
-    account_name_or_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     One-shot send helper for ``send_message`` and cron delivery.
 
     This bypasses the long-poll adapter lifecycle and uses the raw API directly.
-    When ``extra.accounts`` is configured (multi-account), use ``account_name_or_id``
-    to select which account to send from.  Falls back to the first account.
     """
-    hermes_home_str = str(get_hermes_home())
-
-    # Resolve which account to use
-    accounts_list = extra.get("accounts")
-    if accounts_list and isinstance(accounts_list, list):
-        # Multi-account mode: find the matching account
-        target: Optional[Dict[str, Any]] = None
-        for entry in accounts_list:
-            if not isinstance(entry, dict):
-                continue
-            if account_name_or_id and (
-                entry.get("name") == account_name_or_id
-                or entry.get("account_id") == account_name_or_id
-            ):
-                target = entry
-                break
-        if target is None:
-            # Use first account as fallback
-            for entry in accounts_list:
-                if isinstance(entry, dict):
-                    target = entry
-                    break
-        if target is None:
-            return {"error": "Weixin: no accounts found in multi-account config."}
-
-        account_id = str(target.get("account_id") or "").strip()
-        resolved_token = str(target.get("token") or "").strip()
-        base_url = str(target.get("base_url") or extra.get("base_url") or os.getenv("WEIXIN_BASE_URL", ILINK_BASE_URL)).strip().rstrip("/")
-        cdn_base_url = str(target.get("cdn_base_url") or extra.get("cdn_base_url") or os.getenv("WEIXIN_CDN_BASE_URL", WEIXIN_CDN_BASE_URL)).strip().rstrip("/")
-
-        if account_id and not resolved_token:
-            persisted = load_weixin_account(hermes_home_str, account_id)
-            if persisted:
-                resolved_token = str(persisted.get("token") or "").strip()
-                base_url = str(persisted.get("base_url") or base_url).strip().rstrip("/")
-    else:
-        # Legacy single-account mode
-        account_id = str(extra.get("account_id") or os.getenv("WEIXIN_ACCOUNT_ID", "")).strip()
-        base_url = str(extra.get("base_url") or os.getenv("WEIXIN_BASE_URL", ILINK_BASE_URL)).strip().rstrip("/")
-        cdn_base_url = str(extra.get("cdn_base_url") or os.getenv("WEIXIN_CDN_BASE_URL", WEIXIN_CDN_BASE_URL)).strip().rstrip("/")
-        resolved_token = str(token or extra.get("token") or os.getenv("WEIXIN_TOKEN", "")).strip()
-
+    account_id = str(extra.get("account_id") or os.getenv("WEIXIN_ACCOUNT_ID", "")).strip()
+    base_url = str(extra.get("base_url") or os.getenv("WEIXIN_BASE_URL", ILINK_BASE_URL)).strip().rstrip("/")
+    cdn_base_url = str(extra.get("cdn_base_url") or os.getenv("WEIXIN_CDN_BASE_URL", WEIXIN_CDN_BASE_URL)).strip().rstrip("/")
+    resolved_token = str(token or extra.get("token") or os.getenv("WEIXIN_TOKEN", "")).strip()
     if not resolved_token:
         return {"error": "Weixin token missing. Configure WEIXIN_TOKEN or platforms.weixin.token."}
     if not account_id:
         return {"error": "Weixin account ID missing. Configure WEIXIN_ACCOUNT_ID or platforms.weixin.extra.account_id."}
 
-    token_store = ContextTokenStore(hermes_home_str)
+    token_store = ContextTokenStore(str(get_hermes_home()))
     token_store.restore(account_id)
     context_token = token_store.get(account_id, chat_id)
 
     live_adapter = _LIVE_ADAPTERS.get(resolved_token)
     send_session = getattr(live_adapter, '_send_session', None)
-    if live_adapter is not None and send_session is not None and not send_session.closed:
+    if (live_adapter is not None and send_session is not None
+            and not send_session.closed
+            and send_session._loop is asyncio.get_running_loop()):
         last_result: Optional[SendResult] = None
         cleaned = live_adapter.format_message(message)
         if cleaned:
