@@ -2240,33 +2240,35 @@ async def send_weixin_direct(
     One-shot send helper for ``send_message`` and cron delivery.
 
     This bypasses the long-poll adapter lifecycle and uses the raw API directly.
-    When ``extra.accounts`` is configured (multi-account), use ``account_name_or_id``
-    to select which account to send from.  Falls back to the first account.
+    When ``extra.accounts`` is configured, use ``account_name_or_id`` to select
+    which account to send from.  Multiple configured accounts require an
+    explicit selector to avoid sending from the wrong personal WeChat account.
     """
     hermes_home_str = str(get_hermes_home())
 
     # Resolve which account to use
     accounts_list = extra.get("accounts")
     if accounts_list and isinstance(accounts_list, list):
-        # Multi-account mode: find the matching account
+        # Multi-account mode: find the matching account.
+        valid_accounts = [entry for entry in accounts_list if isinstance(entry, dict)]
+        if not valid_accounts:
+            return {"error": "Weixin: no accounts found in multi-account config."}
+
         target: Optional[Dict[str, Any]] = None
-        for entry in accounts_list:
-            if not isinstance(entry, dict):
-                continue
-            if account_name_or_id and (
-                entry.get("name") == account_name_or_id
-                or entry.get("account_id") == account_name_or_id
-            ):
-                target = entry
-                break
-        if target is None:
-            # Use first account as fallback
-            for entry in accounts_list:
-                if isinstance(entry, dict):
+        if account_name_or_id:
+            for entry in valid_accounts:
+                if (
+                    entry.get("name") == account_name_or_id
+                    or entry.get("account_id") == account_name_or_id
+                ):
                     target = entry
                     break
-        if target is None:
-            return {"error": "Weixin: no accounts found in multi-account config."}
+            if target is None:
+                return {"error": f"Weixin account selector not found: {account_name_or_id}"}
+        elif len(valid_accounts) == 1:
+            target = valid_accounts[0]
+        else:
+            return {"error": "Weixin account selector required when multiple accounts are configured."}
 
         account_id = str(target.get("account_id") or "").strip()
         resolved_token = str(target.get("token") or "").strip()
@@ -2295,8 +2297,14 @@ async def send_weixin_direct(
     context_token = token_store.get(account_id, chat_id)
 
     live_adapter = _LIVE_ADAPTERS.get(resolved_token)
-    send_session = getattr(live_adapter, '_send_session', None)
-    if live_adapter is not None and send_session is not None and not send_session.closed:
+    live_accounts = getattr(live_adapter, "_accounts", {}) if live_adapter is not None else {}
+    live_runtime = live_accounts.get(account_id) if isinstance(live_accounts, dict) else None
+    send_session = getattr(live_runtime, "send_session", None)
+    if live_adapter is not None and live_runtime is not None and send_session is not None and not send_session.closed:
+        # Pin this outbound target to the explicitly selected account before
+        # reusing the long-lived adapter helpers.  Otherwise helper methods
+        # resolve unknown chat IDs via the primary account fallback.
+        live_adapter._chat_account[chat_id] = account_id
         last_result: Optional[SendResult] = None
         cleaned = live_adapter.format_message(message)
         if cleaned:

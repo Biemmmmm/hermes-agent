@@ -28,6 +28,7 @@ _FEISHU_TARGET_RE = re.compile(r"^\s*((?:oc|ou|on|chat|open)_[-A-Za-z0-9]+)(?::(
 # through to channel-name resolution, which only matches by name and fails.
 _SLACK_TARGET_RE = re.compile(r"^\s*([CGD][A-Z0-9]{8,})\s*$")
 _WEIXIN_TARGET_RE = re.compile(r"^\s*((?:wxid|gh|v\d+|wm|wb)_[A-Za-z0-9_-]+|[A-Za-z0-9._-]+@chatroom|filehelper)\s*$")
+_WEIXIN_ACCOUNT_PREFIX_RE = re.compile(r"^\s*([A-Za-z0-9._-]+):(.+)\s*$")
 _YUANBAO_TARGET_RE = re.compile(r"^\s*((?:group|direct):[^:]+)\s*$")
 # Discord snowflake IDs are numeric, same regex pattern as Telegram topic targets.
 _NUMERIC_TOPIC_RE = _TELEGRAM_TOPIC_TARGET_RE
@@ -343,6 +344,9 @@ def _parse_target_ref(platform_name: str, target_ref: str):
         match = _WEIXIN_TARGET_RE.fullmatch(target_ref)
         if match:
             return match.group(1), None, True
+        prefixed = _WEIXIN_ACCOUNT_PREFIX_RE.fullmatch(target_ref)
+        if prefixed and _WEIXIN_TARGET_RE.fullmatch(prefixed.group(2)):
+            return target_ref.strip(), None, True
     if platform_name == "yuanbao":
         match = _YUANBAO_TARGET_RE.fullmatch(target_ref)
         if match:
@@ -1377,17 +1381,29 @@ async def _send_weixin(pconfig, chat_id, message, media_files=None):
     except ImportError:
         return {"error": "Weixin adapter not available."}
 
-    # Support "account_name:chat_id" prefix for multi-account targeting
+    # Support "account_name:chat_id" and "account_id:chat_id" prefixes for
+    # multi-account targeting.  Weixin chat IDs do not contain ':', so a colon
+    # here is unambiguously an account selector.
     account_name_or_id = None
     if ":" in chat_id:
-        parts = chat_id.split(":", 1)
+        selector, selected_chat_id = chat_id.split(":", 1)
         accounts = pconfig.extra.get("accounts") if isinstance(pconfig.extra, dict) else None
         if accounts and isinstance(accounts, list):
             for entry in accounts:
-                if isinstance(entry, dict) and entry.get("name") == parts[0]:
-                    account_name_or_id = parts[0]
-                    chat_id = parts[1]
+                if not isinstance(entry, dict):
+                    continue
+                if selector in {str(entry.get("name") or ""), str(entry.get("account_id") or "")}:
+                    account_name_or_id = selector
+                    chat_id = selected_chat_id
                     break
+            if account_name_or_id is None:
+                return {"error": f"Weixin account selector not found: {selector}"}
+        else:
+            return {"error": "Weixin account selector requires platforms.weixin.extra.accounts."}
+    else:
+        accounts = pconfig.extra.get("accounts") if isinstance(pconfig.extra, dict) else None
+        if isinstance(accounts, list) and sum(1 for entry in accounts if isinstance(entry, dict)) > 1:
+            return {"error": "Weixin account selector required when multiple accounts are configured."}
 
     try:
         return await send_weixin_direct(

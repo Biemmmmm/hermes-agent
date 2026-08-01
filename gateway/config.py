@@ -284,8 +284,22 @@ class GatewayConfig:
         for platform, config in self.platforms.items():
             if not config.enabled:
                 continue
-            # Weixin requires both a token and an account_id
+            # Weixin supports legacy single-account config plus multi-account
+            # config via extra.accounts.  The multi-account form intentionally
+            # does not use PlatformConfig.token because every account has its
+            # own iLink bot token.
             if platform == Platform.WEIXIN:
+                accounts = config.extra.get("accounts")
+                if isinstance(accounts, list):
+                    for account in accounts:
+                        if (
+                            isinstance(account, dict)
+                            and account.get("account_id")
+                            and account.get("token")
+                        ):
+                            connected.append(platform)
+                            break
+                    continue
                 if config.extra.get("account_id") and (config.token or config.extra.get("token")):
                     connected.append(platform)
                 continue

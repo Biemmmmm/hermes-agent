@@ -12,7 +12,7 @@ from gateway.config import GatewayConfig, HomeChannel, Platform, _apply_env_over
 from gateway.platforms.base import SendResult
 from gateway.platforms import weixin
 from gateway.platforms.weixin import ContextTokenStore, WeixinAdapter
-from tools.send_message_tool import _parse_target_ref, _send_to_platform
+from tools.send_message_tool import _parse_target_ref, _send_to_platform, _send_weixin
 
 
 def _make_adapter() -> WeixinAdapter:
@@ -214,6 +214,23 @@ class TestWeixinConfig:
 
         assert config.get_connected_platforms() == []
 
+    def test_get_connected_platforms_accepts_multi_account_config(self):
+        config = GatewayConfig(
+            platforms={
+                Platform.WEIXIN: PlatformConfig(
+                    enabled=True,
+                    extra={
+                        "accounts": [
+                            {"name": "life", "account_id": "acct-life", "token": "life-token"},
+                            {"name": "work", "account_id": "acct-work", "token": "work-token"},
+                        ]
+                    },
+                )
+            }
+        )
+
+        assert config.get_connected_platforms() == [Platform.WEIXIN]
+
 
 class TestWeixinStatePersistence:
     def test_save_weixin_account_preserves_existing_file_on_replace_failure(self, tmp_path, monkeypatch):
@@ -285,6 +302,11 @@ class TestWeixinSendMessageIntegration:
         assert _parse_target_ref("weixin", "filehelper") == ("filehelper", None, True)
         assert _parse_target_ref("weixin", "group@chatroom") == ("group@chatroom", None, True)
 
+    def test_parse_target_ref_accepts_weixin_account_prefixed_ids(self):
+        assert _parse_target_ref("weixin", "work:wxid_test123") == ("work:wxid_test123", None, True)
+        assert _parse_target_ref("weixin", "acct-work:filehelper") == ("acct-work:filehelper", None, True)
+        assert _parse_target_ref("weixin", "life:group@chatroom") == ("life:group@chatroom", None, True)
+
     @patch("tools.send_message_tool._send_weixin", new_callable=AsyncMock)
     def test_send_to_platform_routes_weixin_media_to_native_helper(self, send_weixin_mock):
         send_weixin_mock.return_value = {"success": True, "platform": "weixin", "chat_id": "wxid_test123"}
@@ -307,6 +329,109 @@ class TestWeixinSendMessageIntegration:
             "hello",
             media_files=[("/tmp/demo.png", False)],
         )
+
+    @patch("gateway.platforms.weixin.check_weixin_requirements", return_value=True)
+    @patch("gateway.platforms.weixin.send_weixin_direct", new_callable=AsyncMock)
+    def test_send_weixin_routes_named_account_prefix(self, send_direct_mock, _requirements_mock):
+        send_direct_mock.return_value = {"success": True, "platform": "weixin", "chat_id": "wxid_test123"}
+        config = PlatformConfig(
+            enabled=True,
+            extra={
+                "accounts": [
+                    {"name": "life", "account_id": "acct-life", "token": "life-token"},
+                    {"name": "work", "account_id": "acct-work", "token": "work-token"},
+                ]
+            },
+        )
+
+        result = asyncio.run(_send_weixin(config, "work:wxid_test123", "hello"))
+
+        assert result["success"] is True
+        send_direct_mock.assert_awaited_once_with(
+            extra=config.extra,
+            token=config.token,
+            chat_id="wxid_test123",
+            message="hello",
+            media_files=None,
+            account_name_or_id="work",
+        )
+
+    @patch("gateway.platforms.weixin.check_weixin_requirements", return_value=True)
+    @patch("gateway.platforms.weixin.send_weixin_direct", new_callable=AsyncMock)
+    def test_send_weixin_routes_account_id_prefix(self, send_direct_mock, _requirements_mock):
+        send_direct_mock.return_value = {"success": True, "platform": "weixin", "chat_id": "filehelper"}
+        config = PlatformConfig(
+            enabled=True,
+            extra={
+                "accounts": [
+                    {"name": "life", "account_id": "acct-life", "token": "life-token"},
+                    {"name": "work", "account_id": "acct-work", "token": "work-token"},
+                ]
+            },
+        )
+
+        result = asyncio.run(_send_weixin(config, "acct-work:filehelper", "hello"))
+
+        assert result["success"] is True
+        send_direct_mock.assert_awaited_once_with(
+            extra=config.extra,
+            token=config.token,
+            chat_id="filehelper",
+            message="hello",
+            media_files=None,
+            account_name_or_id="acct-work",
+        )
+
+    @patch("gateway.platforms.weixin.check_weixin_requirements", return_value=True)
+    @patch("gateway.platforms.weixin.send_weixin_direct", new_callable=AsyncMock)
+    def test_send_weixin_requires_account_prefix_for_multi_account_config(self, send_direct_mock, _requirements_mock):
+        config = PlatformConfig(
+            enabled=True,
+            extra={
+                "accounts": [
+                    {"name": "life", "account_id": "acct-life", "token": "***"},
+                    {"name": "work", "account_id": "acct-work", "token": "***"},
+                ]
+            },
+        )
+
+        result = asyncio.run(_send_weixin(config, "filehelper", "hello"))
+
+        assert "account selector required" in result["error"]
+        send_direct_mock.assert_not_awaited()
+
+    def test_send_weixin_direct_live_adapter_uses_selected_account(self):
+        class _Session:
+            closed = False
+
+        extra = {
+            "accounts": [
+                {"name": "life", "account_id": "acct-life", "token": "life-token"},
+                {"name": "work", "account_id": "acct-work", "token": "work-token"},
+            ]
+        }
+        adapter = WeixinAdapter(PlatformConfig(enabled=True, extra=extra))
+        for runtime in adapter._accounts.values():
+            runtime.send_session = _Session()
+        adapter._send_text_chunk = AsyncMock()
+
+        with patch.dict(weixin._LIVE_ADAPTERS, {"work-token": adapter}, clear=True):
+            result = asyncio.run(
+                weixin.send_weixin_direct(
+                    extra=extra,
+                    token=None,
+                    chat_id="filehelper",
+                    message="hello",
+                    account_name_or_id="work",
+                )
+            )
+
+        assert result["success"] is True
+        assert adapter._chat_account["filehelper"] == "acct-work"
+        call_kwargs = adapter._send_text_chunk.await_args.kwargs
+        assert call_kwargs["runtime"].config.account_id == "acct-work"
+        assert call_kwargs["chat_id"] == "filehelper"
+        assert call_kwargs["chunk"] == "hello"
 
 
 class TestWeixinChunkDelivery:

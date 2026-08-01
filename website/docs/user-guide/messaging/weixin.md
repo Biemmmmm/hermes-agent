@@ -112,6 +112,37 @@ Set these in `config.yaml` under `platforms.weixin.extra`:
 | `allow_from` | `[]` | User IDs allowed for DMs (when dm_policy=allowlist) |
 | `group_allow_from` | `[]` | Group IDs allowed (when group_policy=allowlist) |
 | `split_multiline_messages` | `false` | When `true`, split multi-line replies into multiple chat messages (legacy behavior). When `false`, keep multi-line replies as one message unless they exceed the length limit. |
+| `accounts` | — | Optional list of personal WeChat accounts for multi-account mode. Each account can define `name`, `account_id`, `token`, `base_url`, `dm_policy`, `allow_from`, `group_policy`, and `group_allow_from`. |
+
+### Multiple personal WeChat accounts
+
+Use `extra.accounts` when one Hermes gateway should run more than one personal WeChat account, for example separate life/work accounts:
+
+```yaml
+platforms:
+  weixin:
+    enabled: true
+    extra:
+      accounts:
+        - name: life
+          account_id: ilink-life-account
+          token: ${WEIXIN_LIFE_TOKEN}
+        - name: work
+          account_id: ilink-work-account
+          token: ${WEIXIN_WORK_TOKEN}
+          dm_policy: allowlist
+          allow_from:
+            - wxid_teammate
+```
+
+Inbound context tokens are stored per `account_id`, so accounts do not share reply state. For outbound `send_message`, prefix the chat target with either the account `name` or `account_id`:
+
+```text
+weixin:work:wxid_target
+weixin:ilink-work-account:filehelper
+```
+
+When multiple accounts are configured, the account prefix is required to avoid accidentally sending from the wrong personal WeChat account. Legacy single-account configuration can still send without an account prefix.
 
 ## Access Policies
 
